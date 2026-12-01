@@ -232,6 +232,7 @@ impl TestHub {
             signup_open,
             max_udp_port_range: 512,
             oidc: super::api::OidcRuntimes::default(),
+            ldap: None,
             webauthn: {
                 let origin =
                     url::Url::parse("https://hub.test.example").expect("test WebAuthn origin");

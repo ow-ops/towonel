@@ -41,7 +41,8 @@ type ConfiguredCoreClient = CoreClient<
 
 #[derive(Clone)]
 pub struct OidcProviderRuntime {
-    pub display_name: &'static str,
+    pub id: String,
+    pub display_name: String,
     /// Swapped by the JWKS refresher on `IdP` key rotation.
     pub client: Arc<arc_swap::ArcSwap<Option<ConfiguredCoreClient>>>,
     pub http: Arc<OidcHttpClient>,
@@ -74,23 +75,20 @@ pub enum OidcFlowKind {
 
 #[derive(Default, Clone)]
 pub struct OidcRuntimes {
-    pub codeberg: Option<OidcProviderRuntime>,
+    pub providers: Vec<OidcProviderRuntime>,
 }
 
 impl std::fmt::Debug for OidcRuntimes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OidcRuntimes")
-            .field("codeberg", &self.codeberg.as_ref().map(|_| "<configured>"))
+        f.debug_list()
+            .entries(self.providers.iter().map(|p| &p.id))
             .finish()
     }
 }
 
 impl OidcRuntimes {
     pub fn get(&self, provider: &str) -> Option<&OidcProviderRuntime> {
-        match provider {
-            "codeberg" => self.codeberg.as_ref(),
-            _ => None,
-        }
+        self.providers.iter().find(|p| p.id == provider)
     }
 }
 
@@ -99,10 +97,11 @@ pub fn build_runtimes(
     metrics: &super::super::metrics::HubMetrics,
 ) -> OidcRuntimes {
     OidcRuntimes {
-        codeberg: cfg
-            .codeberg
-            .as_ref()
-            .map(|c| build_provider_lazy("codeberg", "Codeberg", c, metrics)),
+        providers: cfg
+            .providers
+            .iter()
+            .map(|c| build_provider_lazy(c, metrics))
+            .collect(),
     }
 }
 
@@ -115,8 +114,6 @@ const OIDC_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Build the runtime without blocking startup. The provider metadata
 /// discovery runs in the background with retries until success.
 fn build_provider_lazy(
-    provider_id: &'static str,
-    display_name: &'static str,
     cfg: &OidcProviderConfig,
     metrics: &super::super::metrics::HubMetrics,
 ) -> OidcProviderRuntime {
@@ -140,7 +137,8 @@ fn build_provider_lazy(
         .build();
 
     let runtime = OidcProviderRuntime {
-        display_name,
+        id: cfg.id.clone(),
+        display_name: cfg.display_name.clone(),
         client: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
         http: Arc::clone(&http),
         scopes: vec!["openid".into(), "email".into(), "profile".into()],
@@ -149,8 +147,8 @@ fn build_provider_lazy(
     };
 
     spawn_oidc_initializer(
-        provider_id,
-        display_name,
+        Arc::from(cfg.id.as_str()),
+        Arc::from(cfg.display_name.as_str()),
         issuer,
         http,
         parts,
@@ -162,8 +160,8 @@ fn build_provider_lazy(
 }
 
 fn spawn_oidc_initializer(
-    provider_id: &'static str,
-    display_name: &'static str,
+    provider_id: Arc<str>,
+    display_name: Arc<str>,
     issuer: IssuerUrl,
     http: Arc<OidcHttpClient>,
     parts: ClientParts,
@@ -190,11 +188,11 @@ fn spawn_oidc_initializer(
                     // ratio of oidc_jwks_refresh_total during init.
                     metrics
                         .oidc_jwks_refresh_total
-                        .with_label_values(&[provider_id, "success"])
+                        .with_label_values(&[&*provider_id, "success"])
                         .inc();
                     metrics
                         .oidc_jwks_last_refresh_success_timestamp_seconds
-                        .with_label_values(&[provider_id])
+                        .with_label_values(&[&*provider_id])
                         .set(
                             i64::try_from(towonel_common::time::now_ms() / 1000)
                                 .unwrap_or(i64::MAX),
@@ -216,7 +214,7 @@ fn spawn_oidc_initializer(
                     );
                     metrics
                         .oidc_jwks_refresh_total
-                        .with_label_values(&[provider_id, "failure"])
+                        .with_label_values(&[&*provider_id, "failure"])
                         .inc();
                 }
                 Err(_) => {
@@ -229,7 +227,7 @@ fn spawn_oidc_initializer(
                     );
                     metrics
                         .oidc_jwks_refresh_total
-                        .with_label_values(&[provider_id, "failure"])
+                        .with_label_values(&[&*provider_id, "failure"])
                         .inc();
                 }
             }
@@ -276,8 +274,8 @@ fn build_client(metadata: CoreProviderMetadata, parts: &ClientParts) -> Configur
 }
 
 fn spawn_jwks_refresher_after_init(
-    provider_id: &'static str,
-    display_name: &'static str,
+    provider_id: Arc<str>,
+    display_name: Arc<str>,
     issuer: IssuerUrl,
     http: Arc<OidcHttpClient>,
     parts: ClientParts,
@@ -296,8 +294,8 @@ fn spawn_jwks_refresher_after_init(
                 }
             }
             refresh_provider_metadata(
-                provider_id,
-                display_name,
+                &provider_id,
+                &display_name,
                 &issuer,
                 &http,
                 &parts,
@@ -310,8 +308,8 @@ fn spawn_jwks_refresher_after_init(
 }
 
 async fn refresh_provider_metadata(
-    provider_id: &'static str,
-    display_name: &'static str,
+    provider_id: &str,
+    display_name: &str,
     issuer: &IssuerUrl,
     http: &OidcHttpClient,
     parts: &ClientParts,
@@ -838,9 +836,9 @@ async fn current_session_user_id(
 }
 
 #[derive(Serialize)]
-struct AdvertisedProvider {
-    id: &'static str,
-    display_name: &'static str,
+struct AdvertisedProvider<'a> {
+    id: &'a str,
+    display_name: &'a str,
 }
 
 #[utoipa::path(
@@ -850,16 +848,24 @@ struct AdvertisedProvider {
     responses((status = 200, description = "Configured OIDC providers advertised to the login UI")),
 )]
 pub(super) async fn list_providers(State(state): State<Arc<AppState>>) -> Response {
-    let mut providers: Vec<AdvertisedProvider> = Vec::new();
-    if let Some(r) = state.oidc.codeberg.as_ref() {
-        providers.push(AdvertisedProvider {
-            id: "codeberg",
-            display_name: r.display_name,
-        });
-    }
+    let providers: Vec<AdvertisedProvider<'_>> = state
+        .oidc
+        .providers
+        .iter()
+        .map(|r| AdvertisedProvider {
+            id: &r.id,
+            display_name: &r.display_name,
+        })
+        .collect();
+    // LDAP rides alongside, not in `providers`: it is a username/password
+    // form, not a redirect flow.
+    let ldap = state.ldap.as_ref().map(|l| AdvertisedProvider {
+        id: crate::config::LDAP_PROVIDER_ID,
+        display_name: l.display_name(),
+    });
     json_with_status(
         StatusCode::OK,
-        serde_json::json!({ "providers": providers, "signup_open": state.signup_open }),
+        serde_json::json!({ "providers": providers, "ldap": ldap, "signup_open": state.signup_open }),
     )
 }
 
@@ -1092,7 +1098,7 @@ pub(in crate::hub) const fn oidc_signup_allowed(
 }
 
 #[expect(clippy::too_many_lines, reason = "linear signup with rollback arms")]
-async fn signup_via_oidc(
+pub(super) async fn signup_via_oidc(
     state: &Arc<AppState>,
     provider: &str,
     subject: &str,

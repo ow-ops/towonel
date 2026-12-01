@@ -8,6 +8,7 @@ use towonel_common::time::now_ms;
 use tracing::warn;
 use utoipa::ToSchema;
 
+use crate::config::LDAP_PROVIDER_ID;
 use crate::hub::auth::password;
 use crate::hub::db::auth_tokens::NewAuthToken;
 
@@ -54,7 +55,20 @@ pub(super) async fn post_request(
         let state = Arc::clone(&state);
         let user_id = user.id.clone();
         let user_email = user.email;
+        let directory_only = user.password_hash.is_empty();
         tokio::spawn(async move {
+            // A local password on a directory-provisioned account would
+            // outlive its removal from LDAP.
+            if directory_only {
+                match state.db.list_oauth_identities_for_user(&user_id).await {
+                    Ok(ids) if ids.iter().any(|i| i.provider == LDAP_PROVIDER_ID) => return,
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(error = %e, "list_oauth_identities_for_user failed (reset)");
+                        return;
+                    }
+                }
+            }
             if let Err(e) = issue_and_send_reset(&state, &user_id, &user_email).await {
                 warn!(error = %e, "issue_and_send_reset failed");
             }

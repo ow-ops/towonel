@@ -57,6 +57,7 @@ socket2 = { workspace = true }
 nix = { workspace = true }
 moka = { workspace = true }
 openidconnect = { workspace = true }
+ldap3 = { workspace = true }
 zeroize = { workspace = true }
 backon = { workspace = true }
 papaya = { workspace = true }

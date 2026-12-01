@@ -60,6 +60,7 @@ impl Modify for OperatorSecurity {
     paths(
         super::auth::post_signup,
         super::auth::post_login,
+        super::ldap::post_login,
         super::auth::post_logout,
         super::auth::get_me,
         super::auth::post_twofa_verify,

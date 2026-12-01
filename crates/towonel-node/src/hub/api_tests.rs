@@ -3814,6 +3814,87 @@ async fn oidc_only_user_can_set_password_via_reset() {
 }
 
 #[tokio::test]
+async fn ldap_only_user_gets_no_reset_mail() {
+    use super::db::user_oauth_identities::NewOauthIdentity;
+    use super::db::users::NewUser;
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+
+    for (id, email, provider) in [
+        ("ldap-only", "dave@example.test", "ldap"),
+        ("oidc-only", "erin@example.test", "codeberg"),
+    ] {
+        hub.state
+            .db
+            .insert_user(NewUser {
+                id,
+                email,
+                password_hash: "",
+                role: "user",
+                email_verified_at_ms: Some(1_700_000_000_000),
+                port_quota: None,
+                now_ms: 1_700_000_000_000,
+            })
+            .await
+            .unwrap();
+        hub.state
+            .db
+            .insert_oauth_identity(NewOauthIdentity {
+                provider,
+                subject: id,
+                user_id: id,
+                email: Some(email),
+                now_ms: 1_700_000_000_000,
+            })
+            .await
+            .unwrap();
+        let (s, _) = post_json(
+            &client,
+            &hub.url("/v1/auth/password/reset"),
+            json!({ "email": email }),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+    }
+
+    let mails = snapshot_mails(&hub).await;
+    let reset_to = |to: &str| {
+        mails
+            .iter()
+            .any(|m| m.kind == TestMailKind::PasswordReset && m.to == to)
+    };
+    assert!(reset_to("erin@example.test"));
+    assert!(!reset_to("dave@example.test"));
+}
+
+#[tokio::test]
+async fn ldap_login_is_not_found_when_disabled() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+
+    let (s, body) = post_json(
+        &client,
+        &hub.url("/v1/auth/ldap/login"),
+        json!({"username": "alice", "password": "pw"}),
+        None,
+    )
+    .await;
+    assert_eq!(s, 404);
+    assert_eq!(body["error"]["code"], "ldap_disabled");
+
+    let providers: Value = client
+        .get(hub.url("/v1/auth/providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(providers["ldap"], Value::Null);
+}
+
+#[tokio::test]
 async fn unlink_unknown_provider_returns_not_found() {
     let hub = TestHub::start().await;
     let client = reqwest::Client::new();

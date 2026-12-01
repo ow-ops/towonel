@@ -5,6 +5,7 @@ mod auth;
 mod bootstrap;
 mod entries;
 mod invites;
+mod ldap;
 mod mesh;
 mod metrics_handler;
 pub(in crate::hub) mod oidc;
@@ -17,6 +18,7 @@ mod twofa;
 mod users;
 mod verify;
 
+pub use ldap::LdapRuntime;
 pub use oidc::{OidcRuntimes, build_runtimes as build_oidc_runtimes};
 
 use std::sync::Arc;
@@ -264,6 +266,7 @@ pub struct AppState {
     /// Configured OIDC providers (one runtime per provider). Empty means
     /// no OIDC providers are advertised on `/v1/auth/providers`.
     pub oidc: OidcRuntimes,
+    pub ldap: Option<Arc<LdapRuntime>>,
     pub webauthn: Arc<webauthn_rs::Webauthn>,
     pub passkey_reg_states: PasskeyRegStates,
     pub passkey_auth_states: PasskeyAuthStates,
@@ -721,6 +724,7 @@ fn rate_limited_routes(web_enabled: bool) -> Router<Arc<AppState>> {
         r = r
             .route("/v1/auth/signup", post(auth::post_signup))
             .route("/v1/auth/login", post(auth::post_login))
+            .route("/v1/auth/ldap/login", post(ldap::post_login))
             .route("/v1/auth/logout", post(auth::post_logout))
             .route("/v1/auth/me", get(auth::get_me))
             .route(

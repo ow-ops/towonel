@@ -235,6 +235,7 @@ pub struct HubConfig {
     /// the main DSN when unset. `TOWONEL_HUB_LEADER_DB_DSN`.
     pub leader_db_dsn: Option<String>,
     pub oidc: OidcConfig,
+    pub ldap: Option<LdapConfig>,
     pub console_url: Option<String>,
     /// Suffix for mesh device names, e.g. `nas.towonel.internal`.
     pub mesh_dns_domain: String,
@@ -272,11 +273,15 @@ pub struct MailConfig {
 
 #[derive(Debug, Default, Clone)]
 pub struct OidcConfig {
-    pub codeberg: Option<OidcProviderConfig>,
+    /// In the order the login page lists them.
+    pub providers: Vec<OidcProviderConfig>,
 }
 
 #[derive(Debug, Clone)]
 pub struct OidcProviderConfig {
+    /// URL path segment and `user_oauth_identities.provider` value.
+    pub id: String,
+    pub display_name: String,
     pub issuer: String,
     pub client_id: String,
     pub client_secret: zeroize::Zeroizing<String>,
@@ -285,6 +290,30 @@ pub struct OidcProviderConfig {
     /// when the emails match. Off by default — only enable for providers whose
     /// `email_verified` claim you trust as much as mailbox control.
     pub trust_email_verified: bool,
+}
+
+/// Provider id reserved for LDAP identities in `user_oauth_identities`.
+pub const LDAP_PROVIDER_ID: &str = "ldap";
+
+#[derive(Debug, Clone)]
+pub struct LdapConfig {
+    pub url: String,
+    pub starttls: bool,
+    /// Service account used to search for the user; anonymous search when unset.
+    pub bind_dn: Option<String>,
+    pub bind_password: Option<zeroize::Zeroizing<String>>,
+    pub base_dn: String,
+    /// Search filter with a `{username}` placeholder, substituted escaped.
+    pub user_filter: String,
+    pub mail_attr: String,
+    /// Stable per-user attribute stored as the identity subject.
+    pub id_attr: String,
+    pub display_name: String,
+    /// PEM bundle replacing the system roots for `ldaps://` / `StartTLS`.
+    pub ca_cert_path: Option<PathBuf>,
+    /// Opt-in: link a first LDAP login into an existing local account with
+    /// the same verified email instead of refusing it.
+    pub trust_email: bool,
 }
 
 /// Default UDP port for the iroh QUIC socket. Operators rarely need
@@ -463,11 +492,24 @@ struct RawEnv {
     hub_trusted_proxies: Option<String>,
     hub_rate_limit_per_sec: Option<u32>,
     hub_rate_limit_burst: Option<u32>,
-    hub_oidc_codeberg_issuer: Option<String>,
-    hub_oidc_codeberg_client_id: Option<String>,
-    hub_oidc_codeberg_client_secret: Option<String>,
-    hub_oidc_codeberg_redirect_uri: Option<String>,
-    hub_oidc_codeberg_trust_email_verified: Option<bool>,
+    /// CSV of OIDC provider ids, each configured by
+    /// `TOWONEL_HUB_OIDC_<ID>_*` vars read into `oidc_env`.
+    hub_oidc_providers: Option<String>,
+    /// `TOWONEL_HUB_OIDC_*` vars with the prefix stripped; envy can't
+    /// deserialize names that depend on a provider id.
+    #[serde(skip)]
+    oidc_env: std::collections::BTreeMap<String, String>,
+    hub_ldap_url: Option<String>,
+    hub_ldap_starttls: Option<bool>,
+    hub_ldap_bind_dn: Option<String>,
+    hub_ldap_bind_password: Option<String>,
+    hub_ldap_base_dn: Option<String>,
+    hub_ldap_user_filter: Option<String>,
+    hub_ldap_mail_attr: Option<String>,
+    hub_ldap_id_attr: Option<String>,
+    hub_ldap_display_name: Option<String>,
+    hub_ldap_ca_cert_path: Option<PathBuf>,
+    hub_ldap_trust_email: Option<bool>,
     hub_console_url: Option<String>,
     hub_mesh_dns_domain: Option<String>,
     hub_mesh_exit_nodes_enabled: Option<bool>,
@@ -513,7 +555,13 @@ impl NodeConfig {
     /// Load from `TOWONEL_*` env vars. Lists are CSV; structured values
     /// (`TOWONEL_TENANTS`) are JSON. The README lists every knob.
     pub fn load() -> anyhow::Result<Self> {
-        let raw: RawEnv = envy::prefixed("TOWONEL_").from_env()?;
+        let mut raw: RawEnv = envy::prefixed("TOWONEL_").from_env()?;
+        raw.oidc_env = std::env::vars()
+            .filter_map(|(k, v)| {
+                k.strip_prefix("TOWONEL_HUB_OIDC_")
+                    .map(|rest| (rest.to_string(), v))
+            })
+            .collect();
         Self::from_raw(raw)
     }
 
@@ -555,11 +603,19 @@ impl NodeConfig {
             hub_trusted_proxies,
             hub_rate_limit_per_sec,
             hub_rate_limit_burst,
-            hub_oidc_codeberg_issuer,
-            hub_oidc_codeberg_client_id,
-            hub_oidc_codeberg_client_secret,
-            hub_oidc_codeberg_redirect_uri,
-            hub_oidc_codeberg_trust_email_verified,
+            hub_oidc_providers,
+            oidc_env,
+            hub_ldap_url,
+            hub_ldap_starttls,
+            hub_ldap_bind_dn,
+            hub_ldap_bind_password,
+            hub_ldap_base_dn,
+            hub_ldap_user_filter,
+            hub_ldap_mail_attr,
+            hub_ldap_id_attr,
+            hub_ldap_display_name,
+            hub_ldap_ca_cert_path,
+            hub_ldap_trust_email,
             hub_console_url,
             hub_mesh_dns_domain,
             hub_mesh_exit_nodes_enabled,
@@ -615,16 +671,21 @@ impl NodeConfig {
             .map(std::sync::Arc::new);
 
         let oidc = OidcConfig {
-            codeberg: build_oidc_provider(
-                "TOWONEL_HUB_OIDC_CODEBERG",
-                "https://codeberg.org",
-                hub_oidc_codeberg_issuer,
-                hub_oidc_codeberg_client_id,
-                hub_oidc_codeberg_client_secret,
-                hub_oidc_codeberg_redirect_uri,
-                hub_oidc_codeberg_trust_email_verified,
-            )?,
+            providers: build_oidc_providers(hub_oidc_providers.as_deref(), &oidc_env)?,
         };
+        let ldap = build_ldap_config(RawLdap {
+            url: hub_ldap_url,
+            starttls: hub_ldap_starttls,
+            bind_dn: hub_ldap_bind_dn,
+            bind_password: hub_ldap_bind_password,
+            base_dn: hub_ldap_base_dn,
+            user_filter: hub_ldap_user_filter,
+            mail_attr: hub_ldap_mail_attr,
+            id_attr: hub_ldap_id_attr,
+            display_name: hub_ldap_display_name,
+            ca_cert_path: hub_ldap_ca_cert_path,
+            trust_email: hub_ldap_trust_email,
+        })?;
 
         let console_url = hub_console_url
             .as_deref()
@@ -672,6 +733,7 @@ impl NodeConfig {
             rate_limit_per_sec: hub_rate_limit_per_sec,
             rate_limit_burst: hub_rate_limit_burst,
             oidc,
+            ldap,
             console_url,
             mesh_dns_domain: parse_mesh_dns_domain(hub_mesh_dns_domain.as_deref())?,
             mesh_exit_nodes_enabled: hub_mesh_exit_nodes_enabled.unwrap_or(false),
@@ -811,6 +873,7 @@ struct HubInputs<'a> {
     rate_limit_per_sec: Option<u32>,
     rate_limit_burst: Option<u32>,
     oidc: OidcConfig,
+    ldap: Option<LdapConfig>,
     console_url: Option<String>,
     mesh_dns_domain: String,
     mesh_exit_nodes_enabled: bool,
@@ -854,6 +917,7 @@ fn build_hub_config(inputs: HubInputs<'_>) -> anyhow::Result<HubConfig> {
         rate_limit_per_sec,
         rate_limit_burst,
         oidc,
+        ldap,
         console_url,
         mesh_dns_domain,
         mesh_exit_nodes_enabled,
@@ -976,6 +1040,7 @@ fn build_hub_config(inputs: HubInputs<'_>) -> anyhow::Result<HubConfig> {
         leader_election: leader_election.unwrap_or(true),
         leader_db_dsn,
         oidc,
+        ldap,
         console_url,
         mesh_dns_domain,
         mesh_exit_nodes_enabled,
@@ -1056,45 +1121,176 @@ fn build_mail_config(
     }))
 }
 
-/// Partial configuration is an error rather than a silent fallback so a
-/// deploy typo can't leave the button visible but the callback broken.
+const OIDC_PROVIDER_FIELDS: [&str; 6] = [
+    "ISSUER",
+    "CLIENT_ID",
+    "CLIENT_SECRET",
+    "REDIRECT_URI",
+    "DISPLAY_NAME",
+    "TRUST_EMAIL_VERIFIED",
+];
+
 fn build_oidc_provider(
-    prefix: &str,
-    default_issuer: &str,
-    issuer: Option<String>,
-    client_id: Option<String>,
-    client_secret: Option<String>,
-    redirect_uri: Option<String>,
-    trust_email_verified: Option<bool>,
-) -> anyhow::Result<Option<OidcProviderConfig>> {
-    let any = client_id.is_some() || client_secret.is_some() || redirect_uri.is_some();
-    if !any {
-        return Ok(None);
-    }
-    let require = |name: &str, v: Option<String>| -> anyhow::Result<String> {
-        v.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-            anyhow::anyhow!("{prefix}_{name} is required when any other {prefix}_* var is set")
-        })
+    id: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<OidcProviderConfig> {
+    let key = id.to_ascii_uppercase();
+    let prefix = format!("TOWONEL_HUB_OIDC_{key}");
+    let get = |name: &str| {
+        env.get(&format!("{key}_{name}"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     };
-    let client_id = require("CLIENT_ID", client_id)?;
-    let client_secret = require("CLIENT_SECRET", client_secret)?;
-    let redirect_uri = require("REDIRECT_URI", redirect_uri)?;
-    let issuer = issuer
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_issuer.to_string());
+    let require =
+        |name: &str| get(name).ok_or_else(|| anyhow::anyhow!("{prefix}_{name} is required"));
+    let issuer = require("ISSUER")?;
+    let client_id = require("CLIENT_ID")?;
+    let client_secret = require("CLIENT_SECRET")?;
+    let redirect_uri = require("REDIRECT_URI")?;
     if url::Url::parse(&issuer).is_err() {
         anyhow::bail!("{prefix}_ISSUER ({issuer}) is not a valid URL");
     }
     if url::Url::parse(&redirect_uri).is_err() {
         anyhow::bail!("{prefix}_REDIRECT_URI ({redirect_uri}) is not a valid URL");
     }
-    Ok(Some(OidcProviderConfig {
+    let trust_email_verified = get("TRUST_EMAIL_VERIFIED")
+        .map(|v| {
+            v.parse::<bool>()
+                .with_context(|| format!("{prefix}_TRUST_EMAIL_VERIFIED must be true or false"))
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let display_name = get("DISPLAY_NAME").unwrap_or_else(|| id.to_string());
+    Ok(OidcProviderConfig {
+        id: id.to_string(),
+        display_name,
         issuer,
         client_id,
         client_secret: zeroize::Zeroizing::new(client_secret),
         redirect_uri,
-        trust_email_verified: trust_email_verified.unwrap_or(false),
+        trust_email_verified,
+    })
+}
+
+fn build_oidc_providers(
+    list: Option<&str>,
+    env: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<Vec<OidcProviderConfig>> {
+    let mut providers: Vec<OidcProviderConfig> = Vec::new();
+    for id in list.unwrap_or("").split(',').map(str::trim) {
+        if id.is_empty() {
+            continue;
+        }
+        if !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            anyhow::bail!(
+                "TOWONEL_HUB_OIDC_PROVIDERS: invalid id {id:?} (lowercase letters, digits and _)"
+            );
+        }
+        if id == LDAP_PROVIDER_ID {
+            anyhow::bail!("TOWONEL_HUB_OIDC_PROVIDERS: {id:?} is reserved");
+        }
+        if providers.iter().any(|p| p.id == id) {
+            anyhow::bail!("TOWONEL_HUB_OIDC_PROVIDERS: duplicate id {id:?}");
+        }
+        providers.push(build_oidc_provider(id, env)?);
+    }
+    let known: std::collections::HashSet<String> = providers
+        .iter()
+        .flat_map(|p| {
+            let key = p.id.to_ascii_uppercase();
+            OIDC_PROVIDER_FIELDS.map(|f| format!("{key}_{f}"))
+        })
+        .chain([String::from("PROVIDERS")])
+        .collect();
+    if let Some(key) = env.keys().find(|k| !known.contains(*k)) {
+        anyhow::bail!(
+            "TOWONEL_HUB_OIDC_{key} is not a known setting for any provider in TOWONEL_HUB_OIDC_PROVIDERS"
+        );
+    }
+    Ok(providers)
+}
+
+struct RawLdap {
+    url: Option<String>,
+    starttls: Option<bool>,
+    bind_dn: Option<String>,
+    bind_password: Option<String>,
+    base_dn: Option<String>,
+    user_filter: Option<String>,
+    mail_attr: Option<String>,
+    id_attr: Option<String>,
+    display_name: Option<String>,
+    ca_cert_path: Option<PathBuf>,
+    trust_email: Option<bool>,
+}
+
+const DEFAULT_LDAP_USER_FILTER: &str = "(&(objectClass=person)(uid={username}))";
+
+/// LDAP is enabled by `TOWONEL_HUB_LDAP_URL`; any other `TOWONEL_HUB_LDAP_*`
+/// var without it is an error so a typo can't silently disable it.
+fn build_ldap_config(raw: RawLdap) -> anyhow::Result<Option<LdapConfig>> {
+    let trimmed = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let url = trimmed(raw.url);
+    let base_dn = trimmed(raw.base_dn);
+    let bind_dn = trimmed(raw.bind_dn);
+    let bind_password = raw.bind_password.filter(|s| !s.is_empty());
+    let Some(url) = url else {
+        let any = raw.starttls.is_some()
+            || bind_dn.is_some()
+            || bind_password.is_some()
+            || base_dn.is_some()
+            || raw.user_filter.is_some()
+            || raw.mail_attr.is_some()
+            || raw.id_attr.is_some()
+            || raw.display_name.is_some()
+            || raw.ca_cert_path.is_some()
+            || raw.trust_email.is_some();
+        if any {
+            anyhow::bail!(
+                "TOWONEL_HUB_LDAP_URL is required when any other TOWONEL_HUB_LDAP_* var is set"
+            );
+        }
+        return Ok(None);
+    };
+    let parsed = url::Url::parse(&url)
+        .with_context(|| format!("TOWONEL_HUB_LDAP_URL ({url}) is not a valid URL"))?;
+    let starttls = raw.starttls.unwrap_or(false);
+    match parsed.scheme() {
+        "ldap" => {}
+        "ldaps" if !starttls => {}
+        "ldaps" => anyhow::bail!("TOWONEL_HUB_LDAP_STARTTLS applies to ldap:// URLs, not ldaps://"),
+        other => anyhow::bail!(
+            "TOWONEL_HUB_LDAP_URL: unsupported scheme {other:?} (use ldap:// or ldaps://)"
+        ),
+    }
+    let Some(base_dn) = base_dn else {
+        anyhow::bail!("TOWONEL_HUB_LDAP_BASE_DN is required when TOWONEL_HUB_LDAP_URL is set");
+    };
+    if bind_dn.is_some() != bind_password.is_some() {
+        anyhow::bail!(
+            "TOWONEL_HUB_LDAP_BIND_DN and TOWONEL_HUB_LDAP_BIND_PASSWORD must be set together"
+        );
+    }
+    let user_filter =
+        trimmed(raw.user_filter).unwrap_or_else(|| DEFAULT_LDAP_USER_FILTER.to_string());
+    if !user_filter.contains("{username}") {
+        anyhow::bail!("TOWONEL_HUB_LDAP_USER_FILTER must contain the {{username}} placeholder");
+    }
+    Ok(Some(LdapConfig {
+        url,
+        starttls,
+        bind_dn,
+        bind_password: bind_password.map(zeroize::Zeroizing::new),
+        base_dn,
+        user_filter,
+        mail_attr: trimmed(raw.mail_attr).unwrap_or_else(|| "mail".to_string()),
+        id_attr: trimmed(raw.id_attr).unwrap_or_else(|| "entryUUID".to_string()),
+        display_name: trimmed(raw.display_name).unwrap_or_else(|| "LDAP".to_string()),
+        ca_cert_path: raw.ca_cert_path,
+        trust_email: raw.trust_email.unwrap_or(false),
     }))
 }
 
@@ -1757,13 +1953,18 @@ mod tests {
         let dir = unique_data_dir("oidc-trust-default");
         let cfg = NodeConfig::from_raw(RawEnv {
             data_dir: Some(dir.clone()),
-            hub_oidc_codeberg_client_id: Some("cid".into()),
-            hub_oidc_codeberg_client_secret: Some("secret".into()),
-            hub_oidc_codeberg_redirect_uri: Some("https://hub.example/callback".into()),
+            hub_oidc_providers: Some("codeberg".into()),
+            oidc_env: oidc_env(&[
+                ("CODEBERG_ISSUER", "https://codeberg.org"),
+                ("CODEBERG_CLIENT_ID", "cid"),
+                ("CODEBERG_CLIENT_SECRET", "secret"),
+                ("CODEBERG_REDIRECT_URI", "https://hub.example/callback"),
+            ]),
             ..base_raw_env(&"88".repeat(32))
         })
         .unwrap();
-        let cb = cfg.hub.oidc.codeberg.expect("codeberg configured");
+        let cb = &cfg.hub.oidc.providers[0];
+        assert_eq!(cb.id, "codeberg");
         assert!(!cb.trust_email_verified);
         drop(std::fs::remove_dir_all(&dir));
     }
@@ -1773,15 +1974,193 @@ mod tests {
         let dir = unique_data_dir("oidc-trust-on");
         let cfg = NodeConfig::from_raw(RawEnv {
             data_dir: Some(dir.clone()),
-            hub_oidc_codeberg_client_id: Some("cid".into()),
-            hub_oidc_codeberg_client_secret: Some("secret".into()),
-            hub_oidc_codeberg_redirect_uri: Some("https://hub.example/callback".into()),
-            hub_oidc_codeberg_trust_email_verified: Some(true),
+            hub_oidc_providers: Some("codeberg".into()),
+            oidc_env: oidc_env(&[
+                ("CODEBERG_ISSUER", "https://codeberg.org"),
+                ("CODEBERG_CLIENT_ID", "cid"),
+                ("CODEBERG_CLIENT_SECRET", "secret"),
+                ("CODEBERG_REDIRECT_URI", "https://hub.example/callback"),
+                ("CODEBERG_TRUST_EMAIL_VERIFIED", "true"),
+            ]),
             ..base_raw_env(&"88".repeat(32))
         })
         .unwrap();
-        let cb = cfg.hub.oidc.codeberg.expect("codeberg configured");
+        let cb = &cfg.hub.oidc.providers[0];
+        assert_eq!(cb.id, "codeberg");
         assert!(cb.trust_email_verified);
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    fn oidc_env(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn oidc_providers_keep_list_order() {
+        let dir = unique_data_dir("oidc-multi");
+        let cfg = NodeConfig::from_raw(RawEnv {
+            data_dir: Some(dir.clone()),
+            hub_oidc_providers: Some("codeberg, authentik".into()),
+            oidc_env: oidc_env(&[
+                ("CODEBERG_ISSUER", "https://codeberg.org"),
+                ("CODEBERG_CLIENT_ID", "cid"),
+                ("CODEBERG_CLIENT_SECRET", "secret"),
+                ("CODEBERG_REDIRECT_URI", "https://hub.example/cb"),
+                ("CODEBERG_DISPLAY_NAME", "Codeberg"),
+                (
+                    "AUTHENTIK_ISSUER",
+                    "https://auth.example/application/o/towonel/",
+                ),
+                ("AUTHENTIK_CLIENT_ID", "a-cid"),
+                ("AUTHENTIK_CLIENT_SECRET", "a-secret"),
+                (
+                    "AUTHENTIK_REDIRECT_URI",
+                    "https://hub.example/v1/auth/oidc/authentik/callback",
+                ),
+                ("AUTHENTIK_DISPLAY_NAME", "Company SSO"),
+                ("AUTHENTIK_TRUST_EMAIL_VERIFIED", "true"),
+            ]),
+            ..base_raw_env(&"88".repeat(32))
+        })
+        .unwrap();
+        let ids: Vec<_> = cfg
+            .hub
+            .oidc
+            .providers
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ids, ["codeberg", "authentik"]);
+        let a = &cfg.hub.oidc.providers[1];
+        assert_eq!(a.display_name, "Company SSO");
+        assert_eq!(a.issuer, "https://auth.example/application/o/towonel/");
+        assert!(a.trust_email_verified);
+        assert_eq!(cfg.hub.oidc.providers[0].display_name, "Codeberg");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn oidc_provider_requires_issuer_and_credentials() {
+        let env = oidc_env(&[
+            ("KC_CLIENT_ID", "cid"),
+            ("KC_CLIENT_SECRET", "s"),
+            ("KC_REDIRECT_URI", "https://hub.example/cb"),
+        ]);
+        let err = build_oidc_providers(Some("kc"), &env).unwrap_err();
+        assert!(
+            err.to_string().contains("TOWONEL_HUB_OIDC_KC_ISSUER"),
+            "{err}"
+        );
+        let err = build_oidc_providers(Some("missing"), &env).unwrap_err();
+        assert!(err.to_string().contains("MISSING_ISSUER"), "{err}");
+        let err = build_oidc_providers(None, &env).unwrap_err();
+        assert!(err.to_string().contains("TOWONEL_HUB_OIDC_KC_"), "{err}");
+        let env = oidc_env(&[
+            ("A_ISSUER", "https://a.example"),
+            ("A_CLIENT_ID", "cid"),
+            ("A_CLIENT_SECRET", "s"),
+            ("A_REDIRECT_URI", "https://hub.example/cb"),
+            ("A_B_CLIENT_ID", "cid"),
+        ]);
+        let err = build_oidc_providers(Some("a"), &env).unwrap_err();
+        assert!(err.to_string().contains("A_B_CLIENT_ID"), "{err}");
+    }
+
+    #[test]
+    fn oidc_provider_ids_are_validated() {
+        let env = std::collections::BTreeMap::new();
+        for bad in ["ldap", "Bad", "a-b", "../x"] {
+            assert!(build_oidc_providers(Some(bad), &env).is_err(), "{bad}");
+        }
+        let env = oidc_env(&[
+            ("KC_ISSUER", "https://kc.example/realms/x"),
+            ("KC_CLIENT_ID", "cid"),
+            ("KC_CLIENT_SECRET", "s"),
+            ("KC_REDIRECT_URI", "https://hub.example/cb"),
+        ]);
+        build_oidc_providers(Some("kc,kc"), &env).unwrap_err();
+        let one = build_oidc_providers(Some("kc"), &env).unwrap();
+        assert_eq!(one[0].display_name, "kc");
+    }
+
+    fn raw_ldap() -> RawLdap {
+        RawLdap {
+            url: Some("ldaps://ldap.example".into()),
+            starttls: None,
+            bind_dn: Some("cn=svc,dc=example,dc=org".into()),
+            bind_password: Some("pw".into()),
+            base_dn: Some("ou=people,dc=example,dc=org".into()),
+            user_filter: None,
+            mail_attr: None,
+            id_attr: None,
+            display_name: None,
+            ca_cert_path: None,
+            trust_email: None,
+        }
+    }
+
+    #[test]
+    fn ldap_defaults_apply() {
+        let cfg = build_ldap_config(raw_ldap()).unwrap().unwrap();
+        assert_eq!(cfg.user_filter, DEFAULT_LDAP_USER_FILTER);
+        assert_eq!(cfg.mail_attr, "mail");
+        assert_eq!(cfg.id_attr, "entryUUID");
+        assert_eq!(cfg.display_name, "LDAP");
+        assert!(!cfg.trust_email && !cfg.starttls);
+    }
+
+    #[test]
+    fn ldap_unset_is_disabled_but_partial_is_an_error() {
+        let none = RawLdap {
+            url: None,
+            bind_dn: None,
+            bind_password: None,
+            base_dn: None,
+            ..raw_ldap()
+        };
+        assert!(build_ldap_config(none).unwrap().is_none());
+        let partial = RawLdap {
+            url: None,
+            ..raw_ldap()
+        };
+        build_ldap_config(partial).unwrap_err();
+    }
+
+    #[test]
+    fn ldap_rejects_bad_settings() {
+        let cases = [
+            RawLdap {
+                base_dn: None,
+                ..raw_ldap()
+            },
+            RawLdap {
+                bind_password: None,
+                ..raw_ldap()
+            },
+            RawLdap {
+                user_filter: Some("(uid=alice)".into()),
+                ..raw_ldap()
+            },
+            RawLdap {
+                url: Some("http://ldap.example".into()),
+                ..raw_ldap()
+            },
+            RawLdap {
+                starttls: Some(true),
+                ..raw_ldap()
+            },
+        ];
+        for raw in cases {
+            build_ldap_config(raw).unwrap_err();
+        }
+        let starttls = RawLdap {
+            url: Some("ldap://ldap.example".into()),
+            starttls: Some(true),
+            ..raw_ldap()
+        };
+        assert!(build_ldap_config(starttls).unwrap().unwrap().starttls);
     }
 }

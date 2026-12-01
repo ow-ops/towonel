@@ -1054,6 +1054,7 @@ async fn build_hub_params(
         leader_election: config.hub.leader_election,
         leader_db_dsn: config.hub.leader_db_dsn.clone(),
         oidc: config.hub.oidc.clone(),
+        ldap: config.hub.ldap.clone(),
         mailer,
         webauthn_rp_id: config.hub.webauthn_rp_id.clone(),
         trusted_proxies: config.hub.trusted_proxies.clone(),

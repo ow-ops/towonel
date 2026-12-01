@@ -33,7 +33,7 @@ use towonel_common::invite::InviteHashKey;
 use towonel_common::kek::HubKek;
 use towonel_common::ownership::OwnershipPolicy;
 use towonel_common::routing::RouteTable;
-use tracing::info;
+use tracing::{info, warn};
 use webauthn_rs::WebauthnBuilder;
 
 /// Length of a freshly generated operator API key in bytes (before base64).
@@ -276,6 +276,7 @@ pub struct HubParams {
     /// back to the main DSN when `None`.
     pub leader_db_dsn: Option<String>,
     pub oidc: crate::config::OidcConfig,
+    pub ldap: Option<crate::config::LdapConfig>,
     pub mailer: Option<mail::SharedMailer>,
     pub webauthn_rp_id: Option<String>,
     pub trusted_proxies: Vec<ipnet::IpNet>,
@@ -360,9 +361,21 @@ impl Hub {
         let metrics = metrics::HubMetrics::new();
 
         let oidc = api::build_oidc_runtimes(&self.p.oidc, &metrics);
-        if oidc.codeberg.is_some() {
-            info!("OIDC provider 'codeberg' configured — discovery running in background");
+        for p in &oidc.providers {
+            info!(provider = %p.id, "OIDC provider configured — discovery running in background");
         }
+        let ldap = match self.p.ldap.clone() {
+            Some(cfg) => {
+                if url::Url::parse(&cfg.url).is_ok_and(|u| u.scheme() == "ldap") && !cfg.starttls {
+                    warn!(
+                        "LDAP sign-in uses plaintext ldap:// without StartTLS; passwords cross the network unencrypted"
+                    );
+                }
+                info!(url = %cfg.url, "LDAP sign-in configured");
+                Some(Arc::new(api::LdapRuntime::new(cfg)?))
+            }
+            None => None,
+        };
 
         let parsed = url::Url::parse(&self.p.public_url)
             .map_err(|e| anyhow::anyhow!("invalid public_url for WebAuthn: {e}"))?;
@@ -450,6 +463,7 @@ impl Hub {
             config: tokio::sync::RwLock::default(),
             port_reservations: arc_swap::ArcSwap::from_pointee(Vec::new()),
             oidc,
+            ldap,
             webauthn,
             passkey_reg_states: api::new_passkey_reg_states(),
             passkey_auth_states: api::new_passkey_auth_states(),

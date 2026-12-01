@@ -614,6 +614,49 @@ identity at startup.
 | `TOWONEL_HUB_MESH_DNS_DOMAIN`        | `towonel.internal`                           | Domain mesh device names resolve under                                       |
 | `TOWONEL_HUB_MESH_EXIT_NODES_ENABLED` | `false`                                     | Let mesh devices act as [exit nodes](#exit-nodes)                            |
 
+#### Sign-in providers
+
+The web console can sign users in through any number of OIDC providers
+and one LDAP directory, next to email/password.
+
+OIDC providers are listed in `TOWONEL_HUB_OIDC_PROVIDERS` (CSV of ids:
+lowercase letters, digits, `_`; `ldap` is reserved). Each id `<ID>` is
+configured by `TOWONEL_HUB_OIDC_<ID>_*` with the id uppercased.
+Register `https://<console>/api/v1/auth/oidc/<id>/callback` as the
+redirect URI at the provider.
+
+| Variable                                       | Default | Description                                                                 |
+| ---------------------------------------------- | ------- | --------------------------------------------------------------------------- |
+| `TOWONEL_HUB_OIDC_PROVIDERS`                   |         | Provider ids, e.g. `codeberg,authentik`                                     |
+| `TOWONEL_HUB_OIDC_<ID>_ISSUER`                 |         | Issuer URL, e.g. `https://codeberg.org`. **Required**                       |
+| `TOWONEL_HUB_OIDC_<ID>_CLIENT_ID`              |         | **Required**                                                                |
+| `TOWONEL_HUB_OIDC_<ID>_CLIENT_SECRET`          |         | **Required**                                                                |
+| `TOWONEL_HUB_OIDC_<ID>_REDIRECT_URI`           |         | **Required**                                                                |
+| `TOWONEL_HUB_OIDC_<ID>_DISPLAY_NAME`           | the id  | Button label on the login page                                              |
+| `TOWONEL_HUB_OIDC_<ID>_TRUST_EMAIL_VERIFIED`   | `false` | Link a first login into an existing verified account with the same email    |
+
+LDAP sign-in is enabled by `TOWONEL_HUB_LDAP_URL`. The hub searches for
+the user (as the bind account when set), then binds as the entry found
+with the submitted password. The first successful sign-in creates the
+account, so `TOWONEL_HUB_LDAP_USER_FILTER` decides who may sign in, e.g.
+`(&(uid={username})(memberOf=cn=towonel,ou=groups,dc=example,dc=org))`.
+Active Directory uses `sAMAccountName` and `objectGUID`. The directory is only consulted at sign-in: removing a user from it does not
+end their sessions or API keys, so disable them in towonel too.
+
+| Variable                          | Default                                    | Description                                                                |
+| --------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------- |
+| `TOWONEL_HUB_LDAP_URL`            |                                            | `ldaps://host:636` or `ldap://host:389`                                    |
+| `TOWONEL_HUB_LDAP_STARTTLS`       | `false`                                    | Upgrade an `ldap://` connection with StartTLS                              |
+| `TOWONEL_HUB_LDAP_CA_CERT_PATH`   | system roots                               | PEM bundle to verify the directory's certificate                           |
+| `TOWONEL_HUB_LDAP_BIND_DN`        | anonymous                                  | Account used to search for users                                           |
+| `TOWONEL_HUB_LDAP_BIND_PASSWORD`  |                                            | **Required** with `BIND_DN`                                                |
+| `TOWONEL_HUB_LDAP_BASE_DN`        |                                            | Search base. **Required**                                                  |
+| `TOWONEL_HUB_LDAP_USER_FILTER`    | `(&(objectClass=person)(uid={username}))`  | Must contain `{username}`                                                 |
+| `TOWONEL_HUB_LDAP_MAIL_ATTR`      | `mail`                                     | Email of the created account                                               |
+| `TOWONEL_HUB_LDAP_ID_ATTR`        | `entryUUID`                                | Stable user id                                                             |
+| `TOWONEL_HUB_LDAP_DISPLAY_NAME`   | `LDAP`                                     | Label on the login page                                                    |
+| `TOWONEL_HUB_LDAP_TRUST_EMAIL`    | `false`                                    | Link a first sign-in into an existing verified account with the same email instead of refusing it |
+
 ### Edge
 
 | Variable                            | Default                                | Description                                                                                                                                                            |

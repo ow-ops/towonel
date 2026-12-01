@@ -210,6 +210,9 @@ openidconnect = { version = "4", default-features = false, features = [
   "reqwest",
   "rustls-tls",
 ] }
+ldap3 = { version = "0.12", default-features = false, features = [
+  "tls-rustls-ring",
+] }
 backon = "1"
 ppp = "2"
 papaya = "0.2"
