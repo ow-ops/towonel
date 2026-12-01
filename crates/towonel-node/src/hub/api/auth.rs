@@ -519,24 +519,34 @@ pub(super) async fn reauth_rate_limited(state: &Arc<AppState>, ip_key: &str) -> 
 /// operator-configured trusted-proxy range (`TOWONEL_HUB_TRUSTED_PROXIES`).
 /// When the list is empty (the default) the peer IP is always used, so a peer
 /// from any range — including private/loopback — cannot spoof the lockout key.
+/// Entries are read right to left past trusted hops (e.g. console behind
+/// envoy); the first untrusted one is the client.
 pub(super) fn client_ip_key(
     trusted_proxies: &[ipnet::IpNet],
     peer: &SocketAddr,
     headers: &axum::http::HeaderMap,
 ) -> String {
-    let peer_ip = peer.ip();
-    if !trusted_proxies.iter().any(|net| net.contains(&peer_ip)) {
-        return peer_ip.to_string();
+    let is_trusted = |ip: &std::net::IpAddr| trusted_proxies.iter().any(|net| net.contains(ip));
+    let mut client = peer.ip().to_canonical();
+    if !is_trusted(&client) {
+        return client.to_string();
     }
-    if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(last) = value.rsplit(',').next()
-    {
-        let trimmed = last.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+    // All lines, so a client-sent one can't shadow the proxy's.
+    let lines: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    for entry in lines.iter().rev().flat_map(|line| line.rsplit(',')) {
+        let Ok(ip) = entry.trim().parse::<std::net::IpAddr>() else {
+            break;
+        };
+        client = ip.to_canonical();
+        if !is_trusted(&client) {
+            break;
         }
     }
-    peer_ip.to_string()
+    client.to_string()
 }
 
 pub(super) async fn record_login_failure(state: &Arc<AppState>, email_key: &str, ip_key: &str) {
@@ -763,6 +773,35 @@ mod tests {
         let t = trusted(&["127.0.0.1/32"]);
         let h = headers_with_xff("198.51.100.10, 203.0.113.5");
         assert_eq!(client_ip_key(&t, &peer("127.0.0.1"), &h), "203.0.113.5");
+    }
+
+    #[test]
+    fn ip_key_skips_trusted_hops() {
+        let t = trusted(&["10.244.0.0/16"]);
+        let h = headers_with_xff("198.51.100.10, 203.0.113.5, 10.244.3.4");
+        assert_eq!(client_ip_key(&t, &peer("10.244.1.2"), &h), "203.0.113.5");
+    }
+
+    #[test]
+    fn ip_key_unmaps_ipv4_mapped_addresses() {
+        let t = trusted(&["10.244.0.0/16"]);
+        let h = headers_with_xff("203.0.113.5, ::ffff:10.244.3.4");
+        assert_eq!(client_ip_key(&t, &peer("10.244.1.2"), &h), "203.0.113.5");
+    }
+
+    #[test]
+    fn ip_key_stops_at_unparsable_entry() {
+        let t = trusted(&["10.244.0.0/16"]);
+        let h = headers_with_xff("evil, 10.244.3.4");
+        assert_eq!(client_ip_key(&t, &peer("10.244.1.2"), &h), "10.244.3.4");
+    }
+
+    #[test]
+    fn ip_key_reads_all_xff_lines() {
+        let t = trusted(&["10.244.0.0/16"]);
+        let mut h = headers_with_xff("198.51.100.10");
+        h.append("x-forwarded-for", "203.0.113.5".parse().unwrap());
+        assert_eq!(client_ip_key(&t, &peer("10.244.1.2"), &h), "203.0.113.5");
     }
 
     #[test]
