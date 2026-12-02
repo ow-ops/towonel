@@ -808,6 +808,7 @@ fn web_admin_routes(web_enabled: bool) -> Router<Arc<AppState>> {
         .route("/v1/users/{id}", get(users::get_user))
         .route("/v1/users/{id}/invites", get(invites::list_user_invites))
         .route("/v1/users/{id}/disable", post(users::post_user_disable))
+        .route("/v1/users/{id}/enable", post(users::post_user_enable))
         .route("/v1/users/{id}/port-quota", put(users::put_user_port_quota))
 }
 

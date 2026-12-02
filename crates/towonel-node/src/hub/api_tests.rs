@@ -5356,6 +5356,86 @@ async fn api_key_rejected_after_user_disabled() {
 }
 
 #[tokio::test]
+async fn disabled_user_can_be_enabled_again() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+    let cookie = signup_and_login_user(&hub, &client, "alice@example.test", "hunter22!").await;
+    let me: Value = client
+        .get(hub.url("/v1/auth/me"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let user_id = me["id"].as_str().unwrap().to_string();
+    let (_, created) = create_api_key(&hub, &client, &cookie, json!({"name": "ci"})).await;
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let (status, _) = post_json(
+        &client,
+        &hub.url(&format!("/v1/users/{user_id}/disable")),
+        json!({}),
+        Some(OPERATOR_KEY),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = get_json(&client, &hub.url("/v1/auth/me"), Some(&token)).await;
+    assert_eq!(status, 401);
+
+    let (status, _) = post_json(
+        &client,
+        &hub.url(&format!("/v1/users/{user_id}/enable")),
+        json!({}),
+        Some(OPERATOR_KEY),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, user) = get_json(
+        &client,
+        &hub.url(&format!("/v1/users/{user_id}")),
+        Some(OPERATOR_KEY),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(user["disabled_at_ms"].is_null());
+    // Keys survive a disable, so they work again once the account is enabled.
+    let (status, _) = get_json(&client, &hub.url("/v1/auth/me"), Some(&token)).await;
+    assert_eq!(status, 200);
+
+    // Enabling an active user is a no-op.
+    let (status, _) = post_json(
+        &client,
+        &hub.url(&format!("/v1/users/{user_id}/enable")),
+        json!({}),
+        Some(OPERATOR_KEY),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, _) = post_json(
+        &client,
+        &hub.url("/v1/users/no-such-user/enable"),
+        json!({}),
+        Some(OPERATOR_KEY),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // Hidden from ordinary users, like the other operator routes.
+    let (status, _) = post_json(
+        &client,
+        &hub.url(&format!("/v1/users/{user_id}/enable")),
+        json!({}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
 async fn openapi_specs_and_swagger_ui_served() {
     let hub = TestHub::start().await;
     let client = reqwest::Client::new();

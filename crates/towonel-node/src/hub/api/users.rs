@@ -146,6 +146,53 @@ pub(super) async fn post_user_disable(
     json_ok(serde_json::json!({"ok": true}))
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/users/{id}/enable",
+    tag = "users",
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 200, description = "User enabled; enabling an active user is a no-op"),
+        (status = 404, description = "User not found"),
+    ),
+    security(("operator_key" = [])),
+)]
+pub(super) async fn post_user_enable(
+    State(state): State<Arc<AppState>>,
+    OperatorPrincipal(actor): OperatorPrincipal,
+    Path(id): Path<String>,
+) -> Response {
+    let now = now_ms_i64();
+    match state.db.enable_user(&id, now).await {
+        Ok(true) => {}
+        Ok(false) => return not_found("user not found"),
+        Err(e) => {
+            warn!(error = %e, "enable_user failed");
+            return internal_error();
+        }
+    }
+
+    let (actor_kind, actor_user_id) = principal_actor(&actor);
+    if let Err(e) = state
+        .db
+        .insert_admin_action(NewAdminAction {
+            id: &random_code(16),
+            actor_user_id: actor_user_id.as_deref(),
+            actor_kind,
+            action: "user.enable",
+            target_kind: "user",
+            target_id: Some(&id),
+            metadata: None,
+            now_ms: now,
+        })
+        .await
+    {
+        warn!(error = %e, "insert_admin_action failed");
+    }
+
+    json_ok(serde_json::json!({"ok": true}))
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub(super) struct SetPortQuotaRequest {
     /// Max port reservations across the user's tenants; `null` restores the hub default.

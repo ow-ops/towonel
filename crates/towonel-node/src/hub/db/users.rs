@@ -141,6 +141,23 @@ impl Db {
         Ok(())
     }
 
+    /// Clears `disabled_at_ms`. Returns `false` when no user has this id.
+    pub async fn enable_user(&self, id: &str, now_ms: i64) -> anyhow::Result<bool> {
+        let result = users::Entity::update_many()
+            .col_expr(
+                users::Column::DisabledAtMs,
+                sea_orm::sea_query::Expr::value(Option::<i64>::None),
+            )
+            .col_expr(
+                users::Column::UpdatedAtMs,
+                sea_orm::sea_query::Expr::value(now_ms),
+            )
+            .filter(users::Column::Id.eq(id))
+            .exec(&self.conn)
+            .await?;
+        Ok(result.rows_affected == 1)
+    }
+
     pub async fn list_users(&self) -> anyhow::Result<Vec<UserRow>> {
         use sea_orm::QueryOrder;
         let rows = users::Entity::find()
