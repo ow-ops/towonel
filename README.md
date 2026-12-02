@@ -641,7 +641,9 @@ with the submitted password. The first successful sign-in creates the
 account, so `TOWONEL_HUB_LDAP_USER_FILTER` decides who may sign in, e.g.
 `(&(uid={username})(memberOf=cn=towonel,ou=groups,dc=example,dc=org))`.
 Active Directory uses `sAMAccountName` and `objectGUID`. The directory is only consulted at sign-in: removing a user from it does not
-end their sessions or API keys, so disable them in towonel too.
+end their sessions or API keys, so disable them in towonel too
+(`POST /v1/users/{id}/disable`; `POST /v1/users/{id}/enable` restores
+the account and its API keys).
 
 | Variable                          | Default                                    | Description                                                                |
 | --------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------- |
