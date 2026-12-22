@@ -26,6 +26,9 @@ tokio = { workspace = true, features = ["sync", "time"] }
 towonel-common = { path = "../towonel-common" }
 uniffi = { workspace = true }
 
+[dev-dependencies]
+base64 = { workspace = true }
+
 # No `[lints] workspace = true`: UniFFI's generated scaffolding needs
 # `unsafe`, which the workspace forbids.
 [lints]
