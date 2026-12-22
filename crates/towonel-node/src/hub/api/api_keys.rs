@@ -1,7 +1,8 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -12,7 +13,7 @@ use crate::hub::auth::middleware::Principal;
 use crate::hub::db;
 use crate::hub::db::api_keys::NewApiKey;
 
-use super::auth::new_id;
+use super::auth::{client_ip_key, new_id, reauthenticate};
 use super::signup_invites::now_ms_i64;
 use super::{
     AppState, internal_error, invalid_request, json_ok, json_with_status, not_found, user_required,
@@ -29,6 +30,9 @@ pub(super) struct CreateApiKeyRequest {
     name: String,
     /// Optional lifetime. Omit for a non-expiring key.
     expires_in_days: Option<i64>,
+    /// Accounts without a password need a recent sign-in instead.
+    #[serde(default)]
+    password: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -75,12 +79,15 @@ struct ListApiKeysResponse {
     responses(
         (status = 201, description = "Key created; `token` is shown only once", body = CreateApiKeyResponse),
         (status = 400, description = "Invalid name/expiry or key limit reached"),
-        (status = 403, description = "Only user accounts may create keys"),
+        (status = 401, description = "Invalid password"),
+        (status = 403, description = "Only user accounts may create keys, or the sign-in is not recent enough"),
     ),
     security(("session_cookie" = []), ("api_key" = [])),
 )]
 pub(super) async fn post_api_key(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     principal: Principal,
     axum::Json(body): axum::Json<CreateApiKeyRequest>,
 ) -> Response {
@@ -100,6 +107,12 @@ pub(super) async fn post_api_key(
         }
         Some(_) => return invalid_request("expires_in_days must be between 1 and 365"),
     };
+
+    // A key outlives the session it was made from.
+    let ip_key = client_ip_key(&state.trusted_proxies, &peer, &headers);
+    if let Err(resp) = reauthenticate(&state, &user, &body.password, &headers, &ip_key).await {
+        return resp;
+    }
 
     match state.db.count_api_keys_for_user(&user.id).await {
         Ok(n) if n >= MAX_KEYS_PER_USER => {

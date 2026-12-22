@@ -56,6 +56,8 @@ struct MeResponse {
     role: String,
     twofa_enabled: bool,
     passkeys_enabled: bool,
+    /// Without one, security changes take a recent sign-in instead.
+    has_password: bool,
     /// Port reservations this user may hold; `null` means unlimited.
     port_quota: Option<i64>,
 }
@@ -727,6 +729,7 @@ pub(super) async fn get_me(State(state): State<Arc<AppState>>, principal: Princi
                 role: u.role,
                 twofa_enabled,
                 passkeys_enabled,
+                has_password: !u.password_hash.is_empty(),
                 port_quota,
             })
         }
@@ -738,6 +741,7 @@ pub(super) async fn get_me(State(state): State<Arc<AppState>>, principal: Princi
                 "role": "operator",
                 "twofa_enabled": true,
                 "passkeys_enabled": false,
+                "has_password": false,
                 "port_quota": null,
             }),
         ),

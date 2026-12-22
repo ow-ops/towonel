@@ -5160,8 +5160,15 @@ async fn api_key_authenticates_as_owning_user() {
         .await
         .unwrap();
     let user_id = me_via_cookie["id"].as_str().unwrap().to_string();
+    assert_eq!(me_via_cookie["has_password"], true);
 
-    let (status, body) = create_api_key(&hub, &client, &cookie, json!({"name": "ci"})).await;
+    let (status, body) = create_api_key(
+        &hub,
+        &client,
+        &cookie,
+        json!({"name": "ci", "password": "hunter22!"}),
+    )
+    .await;
     assert_eq!(status, 201);
     let token = body["token"].as_str().unwrap();
     assert!(token.starts_with("twk_"), "token shape: {token}");
@@ -5171,6 +5178,24 @@ async fn api_key_authenticates_as_owning_user() {
     assert_eq!(status, 200);
     assert_eq!(me_via_key["id"].as_str().unwrap(), user_id);
     assert_eq!(me_via_key["email"].as_str().unwrap(), "alice@example.test");
+}
+
+#[tokio::test]
+async fn api_key_create_needs_the_password() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+    let cookie = signup_and_login_user(&hub, &client, "alice@example.test", "hunter22!").await;
+
+    for body in [
+        json!({"name": "ci"}),
+        json!({"name": "ci", "password": "wrong"}),
+    ] {
+        let (status, _) = create_api_key(&hub, &client, &cookie, body).await;
+        assert_eq!(status, 401);
+    }
+    let body = json!({"name": "ci", "password": "hunter22!"});
+    let (status, _) = create_api_key(&hub, &client, &cookie, body).await;
+    assert_eq!(status, 201);
 }
 
 #[tokio::test]
@@ -5195,7 +5220,13 @@ async fn api_key_listed_then_revoked_stops_working() {
     let client = reqwest::Client::new();
     let cookie = signup_and_login_user(&hub, &client, "alice@example.test", "hunter22!").await;
 
-    let (status, created) = create_api_key(&hub, &client, &cookie, json!({"name": "laptop"})).await;
+    let (status, created) = create_api_key(
+        &hub,
+        &client,
+        &cookie,
+        json!({"name": "laptop", "password": "hunter22!"}),
+    )
+    .await;
     assert_eq!(status, 201);
     let token = created["token"].as_str().unwrap().to_string();
     let key_id = created["id"].as_str().unwrap().to_string();
@@ -5242,11 +5273,22 @@ async fn api_key_revoke_scoped_to_owner() {
     let alice = signup_and_login_user(&hub, &client, "alice@example.test", "hunter22!").await;
     let bob = signup_and_login_user(&hub, &client, "bob@example.test", "hunter22!").await;
 
-    let (_, alice_created) =
-        create_api_key(&hub, &client, &alice, json!({"name": "alice-key"})).await;
+    let (_, alice_created) = create_api_key(
+        &hub,
+        &client,
+        &alice,
+        json!({"name": "alice-key", "password": "hunter22!"}),
+    )
+    .await;
     let alice_key_id = alice_created["id"].as_str().unwrap();
 
-    let (_, bob_created) = create_api_key(&hub, &client, &bob, json!({"name": "bob-key"})).await;
+    let (_, bob_created) = create_api_key(
+        &hub,
+        &client,
+        &bob,
+        json!({"name": "bob-key", "password": "hunter22!"}),
+    )
+    .await;
     let bob_token = bob_created["token"].as_str().unwrap();
 
     // Bob cannot delete Alice's key — it's invisible to him.
@@ -5269,7 +5311,7 @@ async fn api_key_with_expiry_is_accepted_and_set() {
         &hub,
         &client,
         &cookie,
-        json!({"name": "ci", "expires_in_days": 30}),
+        json!({"name": "ci", "expires_in_days": 30, "password": "hunter22!"}),
     )
     .await;
     assert_eq!(status, 201);
@@ -5342,7 +5384,13 @@ async fn api_key_rejected_after_user_disabled() {
         .await
         .unwrap();
     let user_id = me["id"].as_str().unwrap().to_string();
-    let (_, created) = create_api_key(&hub, &client, &cookie, json!({"name": "ci"})).await;
+    let (_, created) = create_api_key(
+        &hub,
+        &client,
+        &cookie,
+        json!({"name": "ci", "password": "hunter22!"}),
+    )
+    .await;
     let token = created["token"].as_str().unwrap().to_string();
 
     // Operator disables the account; the key must stop working.
@@ -5374,7 +5422,13 @@ async fn disabled_user_can_be_enabled_again() {
         .await
         .unwrap();
     let user_id = me["id"].as_str().unwrap().to_string();
-    let (_, created) = create_api_key(&hub, &client, &cookie, json!({"name": "ci"})).await;
+    let (_, created) = create_api_key(
+        &hub,
+        &client,
+        &cookie,
+        json!({"name": "ci", "password": "hunter22!"}),
+    )
+    .await;
     let token = created["token"].as_str().unwrap().to_string();
 
     let (status, _) = post_json(

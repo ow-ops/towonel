@@ -403,7 +403,7 @@ async fn wrong_codes_count_when_managing_two_factor() {
 }
 
 #[tokio::test]
-async fn accounts_without_a_password_manage_two_factor_after_a_recent_sign_in() {
+async fn accounts_without_a_password_need_a_recent_sign_in_for_security_changes() {
     use super::auth::session;
     let hub = TestHub::start().await;
     let client = reqwest::Client::new();
@@ -465,6 +465,18 @@ async fn accounts_without_a_password_manage_two_factor_after_a_recent_sign_in() 
     )
     .await;
     assert_eq!(status, 403, "enrolling from an old session");
+    for (cookie, expected) in [(fresh, 201), (stale, 403)] {
+        let (status, body) = send(
+            client
+                .post(hub.url("/v1/auth/api-keys"))
+                .header(COOKIE, cookie)
+                .json(&json!({"name": "ci"})),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let (_, me) = send(client.get(hub.url("/v1/auth/me")).header(COOKIE, fresh)).await;
+    assert_eq!(me["has_password"], false);
 
     // A leaked API key of theirs, next to a new session of someone else.
     let victim = signup_and_login_user(&hub, &client, "victim@example.test", PASSWORD).await;
@@ -472,7 +484,7 @@ async fn accounts_without_a_password_manage_two_factor_after_a_recent_sign_in() 
         client
             .post(hub.url("/v1/auth/api-keys"))
             .header(COOKIE, &victim)
-            .json(&json!({"name": "ci"})),
+            .json(&json!({"name": "ci", "password": PASSWORD})),
     )
     .await;
     let (status, body) = send(
