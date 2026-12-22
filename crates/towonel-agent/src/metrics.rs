@@ -14,6 +14,7 @@ pub mod stream_error {
     pub const NO_SERVICE: &str = "no_service";
     pub const ORIGIN_CONNECT: &str = "origin_connect";
     pub const FORWARD_ERROR: &str = "forward_error";
+    pub const UDP_SESSION_LIMIT: &str = "udp_session_limit";
 }
 
 pub mod direction {

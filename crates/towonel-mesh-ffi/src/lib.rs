@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use towonel_common::hub_error::HubApiError;
 use towonel_mesh::api::{Device as ApiDevice, Enrolled};
 use towonel_mesh::client::is_transient;
@@ -124,6 +124,8 @@ pub struct Mesh {
     rt: Option<Runtime>,
     state_dir: PathBuf,
     running: Arc<Mutex<Option<Running>>>,
+    /// Bumped by `start` and `stop`, so a `start` still under way gives up.
+    turn: watch::Sender<u64>,
     /// Hub and code expiry of the pending sign-in.
     sign_in: Arc<Mutex<Option<(String, tokio::time::Instant)>>>,
 }
@@ -146,6 +148,7 @@ impl Mesh {
             rt: Some(rt),
             state_dir,
             running: Arc::new(Mutex::new(None)),
+            turn: watch::Sender::new(0),
             sign_in: Arc::new(Mutex::new(None)),
         }))
     }
@@ -221,16 +224,39 @@ impl Mesh {
     }
 
     /// Connect to the mesh. Packets for the OS go to `listener.on_packet`.
+    /// Fails with [`MeshError::NotRunning`] if [`Mesh::stop`] is called
+    /// meanwhile.
     pub async fn start(&self, listener: Arc<dyn MeshListener>) -> Result<(), MeshError> {
         let state_dir = self.state_dir.clone();
         let running = Arc::clone(&self.running);
+        let mut turn = self.turn.subscribe();
+        let mut ours = 0;
+        self.turn.send_modify(|n| {
+            *n += 1;
+            ours = *n;
+        });
         self.on_rt(async move {
             let state = StateDir::open(state_dir)?;
             let enrollment = state.load_enrollment()?.ok_or(MeshError::NotEnrolled)?;
             let key = state.device_key()?;
             let client = MeshClient::new(&enrollment.hub_url, key.clone())?;
-            let node = MeshNode::start(client, key, NodeOptions::default()).await?;
+            let superseded = async { drop(turn.wait_for(|n| *n != ours).await) };
+            let node = tokio::select! {
+                node = MeshNode::start(client, key, NodeOptions::default()) => node?,
+                () = superseded => return Err(MeshError::NotRunning),
+            };
             let (to_mesh, mut from_mesh) = node.packet_channel();
+
+            let started = {
+                let mut running = lock(&running);
+                // Checked under the lock `stop` takes after its bump.
+                let node = node.clone();
+                (*turn.borrow() == ours).then(|| running.replace(Running { node, to_mesh }))
+            };
+            let Some(old) = started else {
+                node.shutdown().await;
+                return Err(MeshError::NotRunning);
+            };
 
             let packets = Arc::clone(&listener);
             tokio::spawn(async move {
@@ -243,21 +269,21 @@ impl Mesh {
                 let mut netmap = peers_node.netmap();
                 loop {
                     peers.on_peers_changed(devices(&peers_node));
-                    if netmap.changed().await.is_err() {
-                        return;
+                    // The node owns the netmap, so it never closes under us.
+                    tokio::select! {
+                        _ = peers_node.stopped() => return,
+                        changed = netmap.changed() => if changed.is_err() { return },
                     }
                 }
             });
-            let stop_node = node.clone();
             tokio::spawn(async move {
-                match stop_node.stopped().await {
+                match node.stopped().await {
                     Some(Stopped::Revoked) => listener.on_stopped(StopReason::Removed),
                     Some(Stopped::KeyExpired) => listener.on_stopped(StopReason::KeyExpired),
                     None => {}
                 }
             });
 
-            let old = lock(&running).replace(Running { node, to_mesh });
             if let Some(old) = old {
                 old.node.shutdown().await;
             }
@@ -288,6 +314,8 @@ impl Mesh {
     pub fn set_exit_node(&self, peer: Option<String>) -> Result<(), MeshError> {
         let running = lock(&self.running);
         let running = running.as_ref().ok_or(MeshError::NotRunning)?;
+        // It dials in the background, and the app calls from its own threads.
+        let _rt = self.rt.as_ref().map(Runtime::enter);
         Ok(running.node.set_exit_node(peer.as_deref())?)
     }
 
@@ -307,6 +335,7 @@ impl Mesh {
     }
 
     pub async fn stop(&self) {
+        self.turn.send_modify(|n| *n += 1);
         let running = lock(&self.running).take();
         if let Some(running) = running {
             drop(
@@ -390,4 +419,175 @@ pub fn resolver() -> String {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc as std_mpsc;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use towonel_common::mesh::{MESH_CRED_VERSION, MeshCred};
+
+    use super::*;
+
+    const EXIT_ID: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+    const TENANT: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    struct Ignore;
+
+    impl MeshListener for Ignore {
+        fn on_packet(&self, _packet: Vec<u8>) {}
+        fn on_peers_changed(&self, _peers: Vec<Device>) {}
+        fn on_stopped(&self, _reason: StopReason) {}
+    }
+
+    fn netmap() -> String {
+        let device = |id: &str, name: &str, host: u8, exit: bool| {
+            format!(
+                r#"{{"device_id":"{id}","name":"{name}","os":null,"ipv4":"100.64.0.{host}",
+                "ipv6":"fd00::{host}","tags":[],"owner":null,"key_expires_at_ms":null,
+                "created_at_ms":0,"last_seen_at_ms":null,"exit_node_advertised":{exit},
+                "exit_node_approved":{exit}}}"#
+            )
+        };
+        format!(
+            r#"{{"tenant_id":"{TENANT}","self":{},"peers":[{}],"hub_keys":[],"relay_url":null}}"#,
+            device(TENANT, "phone", 1, false),
+            device(EXIT_ID, "exit", 2, true)
+        )
+    }
+
+    fn cred() -> String {
+        let cred = MeshCred {
+            version: MESH_CRED_VERSION,
+            kid: 1,
+            device_id: [0; 32],
+            tenant_id: TENANT.parse().unwrap(),
+            ipv4: "100.64.0.1".parse().unwrap(),
+            ipv6: "fd00::1".parse().unwrap(),
+            tags: vec![],
+            owner: None,
+            not_after_ms: u64::MAX,
+        };
+        let sig = [0; towonel_common::identity::PQ_SIGNATURE_LEN];
+        format!(
+            r#"{{"cred":{{"kid":1,"cred_b64":"{}","sig_b64":"{}","not_after_ms":1}}}}"#,
+            B64.encode(cred.to_cbor().unwrap()),
+            B64.encode(sig)
+        )
+    }
+
+    fn answer(stream: TcpStream, on_netmap: &impl Fn()) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        reader.read_line(&mut request)?;
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header)?;
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some(v) = header.to_lowercase().strip_prefix("content-length:") {
+                length = v.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length])?;
+        let (status, body) = match request.split(' ').nth(1) {
+            Some("/v1/mesh/netmap") => {
+                on_netmap();
+                ("200 OK", netmap())
+            }
+            Some("/v1/mesh/cred") => ("200 OK", cred()),
+            _ => ("503 Service Unavailable", String::new()),
+        };
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Just enough hub to start against.
+    fn enrolled_mesh(name: &str, on_netmap: impl Fn() + Send + 'static) -> (Arc<Mesh>, PathBuf) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                drop(answer(stream, &on_netmap));
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("towonel-ffi-{name}-{}", std::process::id()));
+        let mesh = Mesh::new(dir.display().to_string()).unwrap();
+        StateDir::open(dir.clone())
+            .unwrap()
+            .save_enrollment(&Enrollment {
+                hub_url,
+                tenant_id: TENANT.into(),
+                device_id: TENANT.into(),
+                name: "phone".into(),
+                ipv4: "100.64.0.1".into(),
+                ipv6: "fd00::1".into(),
+            })
+            .unwrap();
+        (mesh, dir)
+    }
+
+    #[tokio::test]
+    async fn set_exit_node_works_outside_the_runtime() {
+        let (mesh, dir) = enrolled_mesh("exit", || {});
+        mesh.start(Arc::new(Ignore)).await.unwrap();
+        let app = Arc::clone(&mesh);
+        std::thread::spawn(move || app.set_exit_node(Some("exit".into())))
+            .join()
+            .expect("panicked, which aborts the app in release builds")
+            .unwrap();
+        assert_eq!(mesh.exit_node().as_deref(), Some("exit"));
+        mesh.stop().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_releases_everything_start_spawned() {
+        let (mesh, dir) = enrolled_mesh("stop", || {});
+        let listener = Arc::new(Ignore);
+        mesh.start(Arc::clone(&listener) as _).await.unwrap();
+        assert!(Arc::strong_count(&listener) > 1);
+        mesh.stop().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&listener) > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a task still holds the listener");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_cancels_a_start_under_way() {
+        let (asked_tx, asked) = std_mpsc::channel();
+        let (resume, resumed) = std_mpsc::channel::<()>();
+        let (mesh, dir) = enrolled_mesh("cancel", move || {
+            asked_tx.send(()).unwrap();
+            resumed.recv().unwrap_err();
+        });
+        let starting = Arc::clone(&mesh);
+        let start = tokio::spawn(async move { starting.start(Arc::new(Ignore)).await });
+        tokio::task::spawn_blocking(move || asked.recv().unwrap())
+            .await
+            .unwrap();
+        mesh.stop().await;
+        drop(resume);
+        let result = tokio::time::timeout(Duration::from_secs(5), start).await;
+        assert!(matches!(
+            result.unwrap().unwrap(),
+            Err(MeshError::NotRunning)
+        ));
+        assert!(mesh.dns_domain().is_none(), "the VPN came up after stop");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

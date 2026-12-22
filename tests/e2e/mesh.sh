@@ -13,7 +13,10 @@ NET=towonel-mesh-e2e
 # addresses, since exits refuse to forward to private ranges.
 WAN=towonel-mesh-e2e-wan
 WAN_SUBNET=11.10.0.0/24
-WEB_IP=11.10.0.10
+# The same server twice: next to the exit, which is closed to peers, and behind
+# a gateway like the rest of the internet.
+NEIGHBOUR_IP=11.10.0.10
+WEB_IP=11.20.0.10
 IMAGE=archlinux:latest
 
 cleanup() {
@@ -61,11 +64,13 @@ mesh_up() {
 mesh_up alpha --advertise-exit-node
 mesh_up beta
 docker network connect "$WAN" mesh-alpha
-docker run -d --name mesh-web --network "$WAN" --ip "$WEB_IP" -v "$BIN:/usr/local/bin/towonel:ro" \
+docker run -d --name mesh-web --network "$WAN" --ip "$NEIGHBOUR_IP" --cap-add NET_ADMIN -v "$BIN:/usr/local/bin/towonel:ro" \
 	-e TOWONEL_DATA_DIR=/data -e TOWONEL_HUB_ENABLED=true -e TOWONEL_EDGE_ENABLED=false \
 	-e TOWONEL_HUB_DB_DRIVER=sqlite -e TOWONEL_HUB_DB_DSN=/data/hub.sqlite \
 	-e TOWONEL_HUB_LISTEN_ADDR=0.0.0.0:18443 -e TOWONEL_HUB_PUBLIC_URL=https://web.test \
 	"$IMAGE" sh -c 'mkdir -p /data && exec towonel serve' >/dev/null
+docker exec mesh-web ip addr add "$WEB_IP/32" dev lo
+docker exec mesh-alpha ip route add "$WEB_IP" via "$NEIGHBOUR_IP"
 # alpha also serves something to reach over TCP.
 docker exec -d mesh-alpha sh -c 'mkdir -p /d2 && TOWONEL_DATA_DIR=/d2 TOWONEL_HUB_ENABLED=true \
 	TOWONEL_EDGE_ENABLED=false TOWONEL_HUB_DB_DRIVER=sqlite TOWONEL_HUB_DB_DSN=/d2/hub.sqlite \
@@ -103,6 +108,16 @@ done
 docker exec mesh-gamma curl -sf -m 5 "http://$WEB_IP:18443/v1/health" >/dev/null || fail "internet through the exit node"
 docker exec mesh-gamma ip route get "$WEB_IP" | grep -q towonel0 || fail "internet not routed into the mesh"
 docker exec mesh-gamma ping -c 2 -W 5 100.64.0.2 >/dev/null || fail "mesh traffic next to an exit node"
+docker exec mesh-alpha curl -sf -m 5 "http://$NEIGHBOUR_IP:18443/v1/health" >/dev/null || fail "the exit cannot reach its neighbour"
+docker exec mesh-gamma curl -sf -m 3 "http://$NEIGHBOUR_IP:18443/v1/health" >/dev/null 2>&1 &&
+	fail "the exit's own network is reachable through it"
+docker exec mesh-alpha sh -c 'ip link add late type dummy && ip addr add 11.30.0.1/24 dev late && ip link set late up'
+for _ in $(seq 5); do
+	docker exec mesh-alpha nft list set inet towonel connected4 | grep -q 11.30.0.0/24 && break
+	sleep 1
+done
+docker exec mesh-alpha nft list set inet towonel connected4 | grep -q 11.30.0.0/24 ||
+	fail "a network joined while running stays open to peers"
 echo "ok: exit node"
 api -X DELETE "http://127.0.0.1:18443/v1/tenants/$tenant/mesh/devices/$alpha_id" >/dev/null
 sleep 3

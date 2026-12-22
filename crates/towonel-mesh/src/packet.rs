@@ -1,12 +1,18 @@
 //! Just enough IP parsing for routing, anti-spoofing and connection
 //! tracking, plus the ICMP message that makes TCP shrink oversized packets.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
 
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
 pub const PROTO_ICMPV6: u8 = 58;
+const IPV6_FRAGMENT: u8 = 44;
+/// How long Linux waits for the rest of a fragmented packet.
+const FRAGMENT_TTL: Duration = Duration::from_secs(30);
+const MAX_FRAGMENTED: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketInfo {
@@ -54,9 +60,16 @@ fn parse_v4(p: &[u8]) -> Option<PacketInfo> {
 fn parse_v6(p: &[u8]) -> Option<PacketInfo> {
     let src = Ipv6Addr::from(<[u8; 16]>::try_from(p.get(8..24)?).ok()?);
     let dst = Ipv6Addr::from(<[u8; 16]>::try_from(p.get(24..40)?).ok()?);
-    // Extension headers aren't walked: those flows track without ports.
-    let proto = *p.get(6)?;
-    let (src_port, dst_port) = ports(proto, p.get(40..)?);
+    // Other extension headers aren't walked: those flows track without ports.
+    let (proto, (src_port, dst_port)) = match *p.get(6)? {
+        IPV6_FRAGMENT => {
+            let proto = *p.get(40)?;
+            let first = u16::from_be_bytes([*p.get(42)?, *p.get(43)?]) >> 3 == 0;
+            let l4 = p.get(48..)?;
+            (proto, if first { ports(proto, l4) } else { (0, 0) })
+        }
+        proto => (proto, ports(proto, p.get(40..)?)),
+    };
     Some(PacketInfo {
         src: src.into(),
         dst: dst.into(),
@@ -64,6 +77,69 @@ fn parse_v6(p: &[u8]) -> Option<PacketInfo> {
         src_port,
         dst_port,
     })
+}
+
+struct Fragment {
+    id: u32,
+    /// Carries the ports.
+    first: bool,
+}
+
+/// `None` for a packet that isn't fragmented.
+fn fragment(p: &[u8]) -> Option<Fragment> {
+    let be = |i: usize| Some(u16::from_be_bytes([*p.get(i)?, *p.get(i + 1)?]));
+    // Flags and offset, minus "don't fragment" or the reserved bits.
+    let (id, more, offset) = match p.first()? >> 4 {
+        4 => (u32::from(be(4)?), be(6)? & 0x2000, be(6)? & 0x1fff),
+        6 if *p.get(6)? == IPV6_FRAGMENT => (
+            (u32::from(be(44)?) << 16) | u32::from(be(46)?),
+            be(42)? & 1,
+            be(42)? >> 3,
+        ),
+        _ => return None,
+    };
+    (more != 0 || offset != 0).then_some(Fragment {
+        id,
+        first: offset == 0,
+    })
+}
+
+/// A fragment without the ports: anything decided from them would be wrong.
+#[must_use]
+pub fn is_later_fragment(packet: &[u8]) -> bool {
+    fragment(packet).is_some_and(|f| !f.first)
+}
+
+/// Ports of the fragmented packets each peer is sending, so later fragments
+/// are judged like the first.
+#[derive(Default)]
+pub struct Fragments(HashMap<FragmentKey, (Instant, u16, u16)>);
+
+type FragmentKey = ([u8; 32], IpAddr, IpAddr, u8, u32);
+
+impl Fragments {
+    /// Remembers a first fragment's ports, or fills them in on a later one.
+    pub fn resolve(&mut self, sender: [u8; 32], packet: &[u8], mut info: PacketInfo) -> PacketInfo {
+        let Some(fragment) = fragment(packet) else {
+            return info;
+        };
+        let key = (sender, info.src, info.dst, info.proto, fragment.id);
+        if fragment.first {
+            if self.0.len() >= MAX_FRAGMENTED {
+                self.0.retain(|_, (seen, ..)| seen.elapsed() < FRAGMENT_TTL);
+            }
+            if self.0.len() < MAX_FRAGMENTED || self.0.contains_key(&key) {
+                self.0
+                    .insert(key, (Instant::now(), info.src_port, info.dst_port));
+            }
+        } else if let Some((seen, src_port, dst_port)) = self.0.get(&key)
+            && seen.elapsed() < FRAGMENT_TTL
+        {
+            info.src_port = *src_port;
+            info.dst_port = *dst_port;
+        }
+        info
+    }
 }
 
 fn ports(proto: u8, l4: &[u8]) -> (u16, u16) {
@@ -277,6 +353,81 @@ mod tests {
         );
     }
 
+    /// `original` cut in two after `at` bytes of transport payload.
+    fn split_v4(original: &[u8], at: usize, id: u16) -> [Vec<u8>; 2] {
+        let cut = |body: &[u8], flags: u16| {
+            let mut p = original[..20].to_vec();
+            p[2..4].copy_from_slice(&u16::try_from(20 + body.len()).unwrap().to_be_bytes());
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+            p[6..8].copy_from_slice(&flags.to_be_bytes());
+            p.extend_from_slice(body);
+            p
+        };
+        [
+            cut(&original[20..20 + at], 0x2000),
+            cut(&original[20 + at..], u16::try_from(at / 8).unwrap()),
+        ]
+    }
+
+    fn split_v6(original: &[u8], at: usize, id: u32) -> [Vec<u8>; 2] {
+        let cut = |body: &[u8], flags: u16| {
+            let mut p = original[..40].to_vec();
+            p[4..6].copy_from_slice(&u16::try_from(8 + body.len()).unwrap().to_be_bytes());
+            p[6] = IPV6_FRAGMENT;
+            p.extend_from_slice(&[original[6], 0]);
+            p.extend_from_slice(&flags.to_be_bytes());
+            p.extend_from_slice(&id.to_be_bytes());
+            p.extend_from_slice(body);
+            p
+        };
+        [
+            cut(&original[40..40 + at], 1),
+            cut(&original[40 + at..], u16::try_from(at).unwrap()),
+        ]
+    }
+
+    #[test]
+    fn later_fragments_get_the_first_ones_ports() {
+        let v4 = ipv4_tcp([100, 64, 0, 1], [100, 64, 0, 2], 40000, 22, 100);
+        let mut v6 = ipv6_udp(
+            "fd00::1".parse().unwrap(),
+            "fd00::2".parse().unwrap(),
+            40000,
+            22,
+        );
+        v6.resize(140, 0xaa);
+        let mut seen = Fragments::default();
+        for [first, later] in [split_v4(&v4, 16, 7), split_v6(&v6, 16, 7)] {
+            assert!(!is_later_fragment(&first));
+            assert!(is_later_fragment(&later));
+            let bare = parse(&later).unwrap();
+            assert_eq!((bare.src_port, bare.dst_port), (0, 0));
+            assert_eq!(seen.resolve([1; 32], &later, bare), bare, "no first yet");
+
+            let whole = parse(&first).unwrap();
+            assert_eq!((whole.src_port, whole.dst_port), (40000, 22));
+            assert_eq!(seen.resolve([1; 32], &first, whole), whole);
+            assert_eq!(seen.resolve([1; 32], &later, bare), whole);
+            assert_eq!(seen.resolve([2; 32], &later, bare), bare, "another peer");
+        }
+        // Another packet of the same flow.
+        let [_, later] = split_v4(&v4, 16, 8);
+        let bare = parse(&later).unwrap();
+        assert_eq!(seen.resolve([1; 32], &later, bare), bare);
+        assert!(!is_later_fragment(&v4));
+    }
+
+    #[test]
+    fn tracked_fragments_are_bounded() {
+        let packet = ipv4_tcp([100, 64, 0, 1], [100, 64, 0, 2], 40000, 22, 100);
+        let mut seen = Fragments::default();
+        for id in 0..=u16::try_from(MAX_FRAGMENTED).unwrap() {
+            let [first, _] = split_v4(&packet, 16, id);
+            seen.resolve([1; 32], &first, parse(&first).unwrap());
+        }
+        assert_eq!(seen.0.len(), MAX_FRAGMENTED);
+    }
+
     #[test]
     fn rejects_garbage() {
         assert!(parse(&[]).is_none());
@@ -308,6 +459,9 @@ mod tests {
             }
             assert!(parse(&bytes).is_none_or(|p| p.src.is_ipv4() == p.dst.is_ipv4()));
             drop(icmpv4_frag_needed(&bytes, 1200));
+            if let Some(info) = parse(&bytes) {
+                Fragments::default().resolve([0; 32], &bytes, info);
+            }
         }
     }
 

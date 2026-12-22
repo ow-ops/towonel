@@ -54,6 +54,14 @@ const ORIGIN_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ORIGIN_KEEPALIVE_IDLE: Duration = Duration::from_mins(1);
 const ORIGIN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Cap on UDP sessions across all edges and services: each holds a socket and
+/// a 64 KiB buffer.
+const MAX_UDP_SESSIONS: usize = 16_384;
+
+/// Reaps sessions an edge forgot. The edge's own idle timeout goes up to an
+/// hour (`MAX_UDP_IDLE_TIMEOUT_SECS`) and must always fire first.
+const UDP_SESSION_IDLE: Duration = Duration::from_mins(61);
+
 /// Set `TCP_NODELAY` + `SO_KEEPALIVE` on a freshly connected origin socket.
 fn configure_origin_socket(stream: &TcpStream) {
     if let Err(e) = stream.set_nodelay(true) {
@@ -216,11 +224,17 @@ struct UdpOriginTarget {
     /// For port-range services the origin is host-only and each edge port is
     /// forwarded to the origin at the *same* port; the cached addresses carry
     /// port 0 and the connect port comes from the listener. Single-port
-    /// services keep their configured origin port (`false`).
-    use_listener_port: bool,
+    /// services keep their configured origin port (`None`).
+    listener_ports: Option<(u16, u16)>,
 }
 
 impl UdpOriginTarget {
+    /// The edge picks the port, so it must not reach past the range.
+    fn accepts(&self, listener_port: u16) -> bool {
+        self.listener_ports
+            .is_none_or(|(start, end)| (start..=end).contains(&listener_port))
+    }
+
     async fn connect(&self, listener_port: u16) -> anyhow::Result<UdpSocket> {
         let cached = self.resolved.load();
         let mut chosen: SocketAddr = if let Some(addr) = cached.first().copied() {
@@ -229,7 +243,7 @@ impl UdpOriginTarget {
             // Fall back to a fresh resolve so a transient startup DNS miss
             // doesn't permanently brick this service. Host-only (range) origins
             // resolve with a placeholder `:0` port that the listener overrides.
-            let target = if self.use_listener_port {
+            let target = if self.listener_ports.is_some() {
                 format!("{}:0", self.address)
             } else {
                 self.address.clone()
@@ -243,7 +257,7 @@ impl UdpOriginTarget {
                     anyhow::anyhow!("udp origin {} resolved to no addresses", self.address)
                 })?
         };
-        if self.use_listener_port {
+        if self.listener_ports.is_some() {
             chosen.set_port(listener_port);
         }
         let bind_addr: SocketAddr = match chosen {
@@ -270,6 +284,8 @@ pub struct ServiceMap {
     services: HashMap<String, Arc<OriginTarget>>,
     tcp_services: HashMap<String, Arc<TcpOriginTarget>>,
     udp_services: HashMap<String, Arc<UdpOriginTarget>>,
+    udp_sessions: tokio::sync::Semaphore,
+    udp_idle: Duration,
     /// Shared rustls client config for TLS-wrapped origin connections. Built
     /// once at startup from the webpki roots and reused for every stream.
     tls_config: Arc<rustls::ClientConfig>,
@@ -331,7 +347,7 @@ impl ServiceMap {
                 address: svc.origin.clone(),
                 resolved: ArcSwap::from_pointee(initial),
                 is_literal,
-                use_listener_port: svc.is_range(),
+                listener_ports: svc.listen_port_range,
             });
             udp_map.insert(svc.name.clone(), target);
         }
@@ -348,6 +364,8 @@ impl ServiceMap {
             services: map,
             tcp_services: tcp_map,
             udp_services: udp_map,
+            udp_sessions: tokio::sync::Semaphore::new(MAX_UDP_SESSIONS),
+            udp_idle: UDP_SESSION_IDLE,
             tls_config,
         })
     }
@@ -904,6 +922,19 @@ async fn handle_udp_stream(
             "no udp service configured for `{service_name}`"
         ));
     };
+    // The edge listener port rides in `dst`; range services forward to the
+    // origin host at this same port, single-port services ignore it.
+    let listener_port = client_addrs.dst.port();
+    if !target.accepts(listener_port) {
+        metrics.record_stream_error(metrics::stream_error::NO_SERVICE);
+        return Err(anyhow::anyhow!(
+            "port {listener_port} is outside the range of udp service `{service_name}`"
+        ));
+    }
+    let Ok(_session) = service_map.udp_sessions.try_acquire() else {
+        metrics.record_stream_error(metrics::stream_error::UDP_SESSION_LIMIT);
+        return Err(anyhow::anyhow!("too many udp sessions"));
+    };
 
     let span = info_span!("udp_stream",
         service = %service_name,
@@ -914,9 +945,7 @@ async fn handle_udp_stream(
 
     async {
         debug!("forwarding udp service to origin");
-        // The edge listener port rides in `dst`; range services forward to the
-        // origin host at this same port, single-port services ignore it.
-        let socket = match target.connect(client_addrs.dst.port()).await {
+        let socket = match target.connect(listener_port).await {
             Ok(s) => s,
             Err(e) => {
                 metrics.record_stream_error(metrics::stream_error::ORIGIN_CONNECT);
@@ -966,6 +995,8 @@ async fn handle_udp_stream(
                     }
                     Err(e) => break Err(e.into()),
                 },
+                // Restarts with each datagram, either way.
+                () = tokio::time::sleep(service_map.udp_idle) => break Ok(()),
             }
         };
         drop(quic_send.finish().await);
@@ -1327,6 +1358,128 @@ mod tests {
         timeout(SETUP, upload).await.unwrap().unwrap();
         agent.close().await;
         edge.close().await;
+    }
+
+    struct UdpEdge {
+        origin: UdpSocket,
+        // Dropping an endpoint closes its connections.
+        _endpoints: (iroh::Endpoint, iroh::Endpoint),
+        peer: iroh::endpoint::Connection,
+        metrics: Arc<AgentMetrics>,
+    }
+
+    impl UdpEdge {
+        /// A range service covering only the origin's port, then `tweak`ed.
+        async fn start(tweak: impl FnOnce(&mut ServiceMap)) -> Self {
+            drop(rustls::crypto::ring::default_provider().install_default());
+            let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = origin.local_addr().unwrap().port();
+            let service = UdpServiceConfig {
+                name: "range".into(),
+                origin: "127.0.0.1".into(),
+                listen_port: None,
+                listen_port_range: Some((port, port)),
+                idle_timeout_secs: None,
+            };
+            let mut services = ServiceMap::from_config(&[], &[], &[service]).await.unwrap();
+            tweak(&mut services);
+            let (edge, agent, conn, peer) = local_connection().await;
+            let metrics = Arc::new(AgentMetrics::new());
+            tokio::spawn(handle_connection(
+                TunnelConn::Iroh(conn),
+                edge.id(),
+                Arc::new(services),
+                Arc::clone(&metrics),
+            ));
+            Self {
+                origin,
+                _endpoints: (edge, agent),
+                peer,
+                metrics,
+            }
+        }
+
+        /// Open a session on `port` and send it one datagram.
+        async fn session(
+            &self,
+            port: u16,
+        ) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
+            let (mut send, recv) = self.peer.open_bi().await.unwrap();
+            let addrs = ClientAddrs {
+                dst: SocketAddr::from(([192, 0, 2, 1], port)),
+                ..v4_addrs()
+            };
+            let route = format!("{UDP_ROUTE_PREFIX}range");
+            towonel_common::tunnel::write_handshake(&mut send, &route, addrs)
+                .await
+                .unwrap();
+            drop(write_datagram_frame(&mut send, b"ping").await);
+            (send, recv)
+        }
+
+        fn port(&self) -> u16 {
+            self.origin.local_addr().unwrap().port()
+        }
+
+        async fn origin_gets_ping(&self) {
+            let mut buf = [0; 16];
+            let n = tokio::time::timeout(Duration::from_secs(3), self.origin.recv(&mut buf))
+                .await
+                .expect("datagram never reached the origin")
+                .unwrap();
+            assert_eq!(&buf[..n], b"ping");
+        }
+
+        /// Until the agent ends the stream.
+        async fn ended(recv: &mut iroh::endpoint::RecvStream) {
+            drop(
+                tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(1024))
+                    .await
+                    .expect("the agent kept the session"),
+            );
+        }
+
+        fn errors(&self, reason: &str) -> u64 {
+            self.metrics
+                .stream_errors
+                .with_label_values(&[reason])
+                .get()
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_range_refuses_ports_outside_it() {
+        let udp = UdpEdge::start(|_| {}).await;
+        // Listening next to the range, where a hostile edge would aim.
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_send, mut recv) = udp.session(other.local_addr().unwrap().port()).await;
+        UdpEdge::ended(&mut recv).await;
+        assert_eq!(udp.errors(metrics::stream_error::NO_SERVICE), 1);
+        let mut buf = [0; 16];
+        other.try_recv(&mut buf).unwrap_err();
+
+        let _session = udp.session(udp.port()).await;
+        udp.origin_gets_ping().await;
+    }
+
+    #[tokio::test]
+    async fn udp_sessions_are_capped() {
+        let udp = UdpEdge::start(|s| s.udp_sessions = tokio::sync::Semaphore::new(1)).await;
+        let _first = udp.session(udp.port()).await;
+        udp.origin_gets_ping().await;
+        let (_send, mut recv) = udp.session(udp.port()).await;
+        UdpEdge::ended(&mut recv).await;
+        assert_eq!(udp.errors(metrics::stream_error::UDP_SESSION_LIMIT), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_udp_sessions_end() {
+        let udp = UdpEdge::start(|s| s.udp_idle = Duration::from_millis(200)).await;
+        let (_send, mut recv) = udp.session(udp.port()).await;
+        udp.origin_gets_ping().await;
+        UdpEdge::ended(&mut recv).await;
+        // The edge's own timeout, capped at an hour, has to win.
+        assert!(UDP_SESSION_IDLE > Duration::from_hours(1));
     }
 
     fn v4_addrs() -> ClientAddrs {

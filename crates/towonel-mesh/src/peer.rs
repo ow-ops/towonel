@@ -14,7 +14,7 @@ use towonel_common::edge_cred::{AuthFrame, Kid};
 use towonel_common::identity::{PQ_SIGNATURE_LEN, PqPublicKey, TenantId};
 use towonel_common::mesh::{MESH_CRED_VERSION, MeshCred, verify_mesh_cred};
 
-use crate::api::{Cred, Netmap};
+use crate::api::{Cred, Device, Netmap};
 use crate::packet::PacketInfo;
 use crate::policy::Policy;
 
@@ -24,6 +24,9 @@ pub const MAX_HELLO_LEN: usize = 16 * 1024;
 
 const FORWARD_VERSION: u8 = 1;
 const FORWARD_TCP: u8 = 1;
+/// Instead of a forward header: a renewed hello follows. Devices that don't
+/// know it drop the stream.
+pub const RENEW_HEADER: [u8; 4] = [FORWARD_VERSION, 2, 0, 0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -63,7 +66,7 @@ pub const fn parse_forward_header(header: [u8; 4]) -> Option<u16> {
 #[derive(Debug, Clone)]
 pub struct Trust {
     pub tenant: TenantId,
-    pub peers: HashMap<[u8; 32], crate::api::Device>,
+    pub peers: HashMap<[u8; 32], Device>,
     pub by_ip: HashMap<IpAddr, [u8; 32]>,
     pub hub_keys: HashMap<Kid, PqPublicKey>,
     /// `None`: the built-in [`default_allows`].
@@ -100,8 +103,8 @@ impl Trust {
     }
 
     /// Accept `frame` from `remote` only if the hub signed it for this tenant,
-    /// for that exact key, it hasn't expired, and the peer is still in the
-    /// netmap (revocation).
+    /// for that exact key, it hasn't expired, and the netmap still lists the
+    /// peer (revocation) with what the credential says about it.
     pub fn verify(
         &self,
         frame: &AuthFrame,
@@ -131,9 +134,24 @@ impl Trust {
             "credential is for another device"
         );
         ensure!(cred.not_after_ms > now_ms, "credential expired");
-        ensure!(self.peers.contains_key(remote), "peer is not in the netmap");
+        let device = self
+            .peers
+            .get(remote)
+            .context("peer is not in the netmap")?;
+        ensure!(is_current(&cred, device), "credential is out of date");
         Ok(cred)
     }
+}
+
+/// Whether the hub would still sign `cred` for `device`: same tags and owner,
+/// and a key that lasts as long. Credentials normally expire well before keys.
+#[must_use]
+pub fn is_current(cred: &MeshCred, device: &Device) -> bool {
+    cred.tags == device.tags
+        && cred.owner == device.owner
+        && device
+            .key_expires_at_ms
+            .is_none_or(|t| u64::try_from(t).is_ok_and(|t| t >= cred.not_after_ms))
 }
 
 enum Principal<'a> {
@@ -343,7 +361,7 @@ mod tests {
                             ipv4: "100.64.0.9".into(),
                             ipv6: "fd00::9".into(),
                             tags: vec![],
-                            owner: None,
+                            owner: Some("alice".into()),
                             key_expires_at_ms: None,
                             created_at_ms: 0,
                             last_seen_at_ms: None,
@@ -456,6 +474,30 @@ mod tests {
             for (name, frame, want) in cases {
                 let got = hub.check(&frame);
                 assert!(got.contains(want), "{name}: {got}");
+            }
+        }
+
+        #[test]
+        fn rejects_a_credential_the_netmap_contradicts() {
+            let changed = |change: fn(&mut Device)| {
+                let mut hub = Hub::new(&[REMOTE]);
+                change(hub.trust.peers.get_mut(&REMOTE).unwrap());
+                hub.check(&hub.sign(&hub.cred(), MESH_CRED_SIGN_CONTEXT))
+            };
+            assert_eq!(
+                changed(|d| d.key_expires_at_ms = Some(i64::MAX)),
+                "ok",
+                "credentials are shorter-lived than keys"
+            );
+            // `NOW + 1`, the credential's own expiry.
+            assert_eq!(changed(|d| d.key_expires_at_ms = Some(1_001)), "ok");
+            for change in [
+                (|d| d.key_expires_at_ms = Some(1_000)) as fn(&mut Device),
+                |d| d.tags = vec!["tag:server".into()],
+                |d| d.owner = Some("bob".into()),
+                |d| d.owner = None,
+            ] {
+                assert_eq!(changed(change), "credential is out of date");
             }
         }
 

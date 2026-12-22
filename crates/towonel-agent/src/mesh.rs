@@ -65,11 +65,11 @@ pub async fn run(
     let services = Arc::new(services);
     let mut delay = RETRY_BASE;
     loop {
-        let outcome = tokio::select! {
-            () = shutdown.cancelled() => return,
-            r = serve(&hub_url, &services, &up, &shutdown) => r,
+        // Not raced against `shutdown`: dropping `serve` would skip closing
+        // the node, and peers would wait out the QUIC timeout.
+        let Err(e) = Box::pin(serve(&hub_url, &services, &up, &shutdown)).await else {
+            return;
         };
-        let Err(e) = outcome else { return };
         warn!(error = %format!("{e:#}"), retry_secs = delay.as_secs(), "mesh unavailable");
         tokio::select! {
             () = shutdown.cancelled() => return,
@@ -85,6 +85,30 @@ async fn serve(
     up: &IntGauge,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<()> {
+    let joined = tokio::select! {
+        () = shutdown.cancelled() => return Ok(()),
+        joined = join(hub_url, services) => joined?,
+    };
+    let Some(node) = joined else { return Ok(()) };
+    up.set(1);
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        reason = node.stopped() => match reason {
+            Some(Stopped::Revoked) => error!("removed from the mesh; mesh services are off"),
+            Some(Stopped::KeyExpired) => error!("mesh device key expired; mesh services are off"),
+            None => {}
+        },
+    }
+    up.set(0);
+    node.shutdown().await;
+    Ok(())
+}
+
+/// `None` when retrying won't help.
+async fn join(
+    hub_url: &str,
+    services: &Arc<HashMap<u16, String>>,
+) -> anyhow::Result<Option<MeshNode>> {
     let dir = std::env::var_os("TOWONEL_MESH_STATE_DIR")
         .filter(|d| !d.is_empty())
         .map_or_else(StateDir::default_path, Into::into);
@@ -96,7 +120,7 @@ async fn serve(
     let enrolled = state.load_enrollment()?.is_some();
     if auth_key.is_none() && !enrolled {
         error!("TOWONEL_MESH_AUTH_KEY is required to join the mesh; mesh services are off");
-        return Ok(());
+        return Ok(None);
     }
     let device =
         match towonel_mesh::join_unattended(&state, hub_url, auth_key.as_deref(), &name).await {
@@ -109,11 +133,11 @@ async fn serve(
                      reusable key in the Secret (`towonel mesh auth-key --k8s-secret`) and \
                      restart the pod"
                 );
-                return Ok(());
+                return Ok(None);
             }
             Err(e) if is_access_error(&e) => {
                 error!(error = %format!("{e:#}"), "not joining the mesh");
-                return Ok(());
+                return Ok(None);
             }
             Err(e) => return Err(e),
         };
@@ -131,19 +155,7 @@ async fn serve(
     let mut ports: Vec<_> = services.keys().copied().collect();
     ports.sort_unstable();
     info!(name = %device.name, ipv4 = %device.ipv4, ?ports, "in the mesh");
-    up.set(1);
-
-    tokio::select! {
-        () = shutdown.cancelled() => {}
-        reason = node.stopped() => match reason {
-            Some(Stopped::Revoked) => error!("removed from the mesh; mesh services are off"),
-            Some(Stopped::KeyExpired) => error!("mesh device key expired; mesh services are off"),
-            None => {}
-        },
-    }
-    up.set(0);
-    node.shutdown().await;
-    Ok(())
+    Ok(Some(node))
 }
 
 fn is_access_error(e: &anyhow::Error) -> bool {

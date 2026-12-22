@@ -12,7 +12,7 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets::Minimal};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, Watcher};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use towonel_common::edge_cred::AuthFrame;
 use towonel_common::mesh::MeshCred;
@@ -22,10 +22,11 @@ use tracing::{debug, info, warn};
 use crate::api::{Device, Netmap};
 use crate::client::{MeshClient, StreamEvent};
 use crate::dns;
-use crate::packet::{self, PacketInfo};
+use crate::packet::{self, Fragments, PacketInfo};
 use crate::peer::{
-    ForwardStatus, MAX_HELLO_LEN, MESH_ALPN, Trust, egress_allowed, exit_reply_allowed,
-    flow_allowed, forward_header, hello_frame, inbound_allowed, is_internet, parse_forward_header,
+    ForwardStatus, MAX_HELLO_LEN, MESH_ALPN, RENEW_HEADER, Trust, egress_allowed,
+    exit_reply_allowed, flow_allowed, forward_header, hello_frame, inbound_allowed, is_current,
+    is_internet, parse_forward_header,
 };
 
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -41,6 +42,16 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_mins(1);
 const ADDR_REPORT_SETTLE: Duration = Duration::from_secs(1);
 /// Per device when a tag matches several: a down replica shouldn't stall.
 const TAG_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A silent peer must not hold a handshake open.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an inbound connection waits for our own dial to the same peer.
+/// Shorter than the handshake timeout the peer is counting down.
+const CROSSED_DIAL_WAIT: Duration = Duration::from_secs(5);
+/// Inbound handshakes at once; more are refused.
+const MAX_HANDSHAKES: usize = 256;
+/// Between attempts to reach a peer, or to renew our credential.
+const REDIAL_DELAY: Duration = Duration::from_secs(1);
+const RENEW_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default)]
 pub struct NodeOptions {
@@ -70,6 +81,15 @@ pub struct MeshNode {
     inner: Arc<Inner>,
 }
 
+struct Peer {
+    conn: Connection,
+    /// Replaced when the peer renews it.
+    cred: Arc<RwLock<MeshCred>>,
+}
+
+/// Held while connecting to a peer; keeps the last failure for those waiting.
+type Dialing = Arc<tokio::sync::Mutex<Option<(Instant, String)>>>;
+
 struct Inner {
     endpoint: Endpoint,
     client: MeshClient,
@@ -77,11 +97,13 @@ struct Inner {
     netmap: watch::Sender<Netmap>,
     trust: RwLock<Trust>,
     hello: RwLock<(AuthFrame, MeshCred)>,
-    conns: Mutex<HashMap<EndpointId, Connection>>,
+    conns: Mutex<HashMap<EndpointId, Peer>>,
+    dialing: Mutex<HashMap<EndpointId, Dialing>>,
     /// Packets waiting for a connection that's being dialed.
     pending: Mutex<HashMap<EndpointId, Vec<Bytes>>>,
     /// Flows this device started, so replies pass the inbound policy.
     flows: Mutex<HashMap<Flow, Instant>>,
+    fragments: Mutex<Fragments>,
     to_host: RwLock<Option<mpsc::Sender<Bytes>>>,
     /// Picked exit's device id, kept while unusable so traffic resumes.
     exit_choice: RwLock<Option<String>>,
@@ -137,12 +159,38 @@ impl MeshNode {
             .context("failed to bind the mesh endpoint")?;
         debug!(device = %endpoint.id(), "mesh endpoint ready");
 
+        let node = Self::new(
+            endpoint,
+            client,
+            lookup,
+            netmap,
+            trust,
+            hello,
+            opts.services,
+        );
+        tokio::spawn(node.clone().accept_loop());
+        tokio::spawn(node.clone().follow_netmap());
+        tokio::spawn(node.clone().report_addrs());
+        tokio::spawn(node.clone().report_services());
+        tokio::spawn(node.clone().refresh_cred());
+        Ok(node)
+    }
+
+    fn new(
+        endpoint: Endpoint,
+        client: MeshClient,
+        lookup: MemoryLookup,
+        netmap: Netmap,
+        trust: Trust,
+        hello: (AuthFrame, MeshCred),
+        services: Option<Arc<HashMap<u16, String>>>,
+    ) -> Self {
         let transport_ports = endpoint
             .bound_sockets()
             .iter()
             .map(SocketAddr::port)
             .collect();
-        let node = Self {
+        Self {
             inner: Arc::new(Inner {
                 endpoint,
                 client,
@@ -151,24 +199,20 @@ impl MeshNode {
                 trust: RwLock::new(trust),
                 hello: RwLock::new(hello),
                 conns: Mutex::new(HashMap::new()),
+                dialing: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
                 flows: Mutex::new(HashMap::new()),
+                fragments: Mutex::new(Fragments::default()),
                 to_host: RwLock::new(None),
                 exit_choice: RwLock::new(None),
                 exit_peer: RwLock::new(None),
                 exit_relayed: AtomicBool::new(false),
                 transport_ports,
-                services: opts.services,
+                services,
                 stopped: RwLock::new(None),
                 cancel: CancellationToken::new(),
             }),
-        };
-        tokio::spawn(node.clone().accept_loop());
-        tokio::spawn(node.clone().follow_netmap());
-        tokio::spawn(node.clone().report_addrs());
-        tokio::spawn(node.clone().report_services());
-        tokio::spawn(node.clone().refresh_cred());
-        Ok(node)
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -199,6 +243,7 @@ impl MeshNode {
                     .ok()
                     .and_then(|id| EndpointId::from_bytes(&id).ok())
                     .and_then(|id| conns.get(&id))
+                    .map(|p| &p.conn)
                     .filter(|c| c.close_reason().is_none());
                 PeerStatus {
                     relayed: conn.and_then(relayed),
@@ -324,8 +369,11 @@ impl MeshNode {
             return;
         }
         let peer = read(&self.inner.trust).by_ip.get(&info.dst).copied();
+        let later_fragment = packet::is_later_fragment(&packet);
         if let Some(id) = peer.and_then(|id| EndpointId::from_bytes(&id).ok()) {
-            self.track(Flow::outbound(&info));
+            if !later_fragment {
+                self.track(Flow::outbound(&info));
+            }
             self.send_to(id, packet);
             return;
         }
@@ -334,7 +382,9 @@ impl MeshNode {
             match self.path(exit) {
                 Path::Direct(conn) => {
                     self.note_exit_relayed(false);
-                    self.track(Flow::outbound(&info));
+                    if !later_fragment {
+                        self.track(Flow::outbound(&info));
+                    }
                     self.send_packet(&conn, packet);
                 }
                 Path::Relayed => self.note_exit_relayed(true),
@@ -343,13 +393,17 @@ impl MeshNode {
         }
     }
 
+    /// The open connection to `id`, unless its credential ran out.
+    fn live(&self, id: EndpointId) -> Option<Connection> {
+        lock(&self.inner.conns)
+            .get(&id)
+            .filter(|p| p.conn.close_reason().is_none() && !expired(&read(&p.cred)))
+            .map(|p| p.conn.clone())
+    }
+
     /// Internet traffic never crosses the relay: its host may forbid VPNs.
     fn path(&self, id: EndpointId) -> Path {
-        let live = lock(&self.inner.conns)
-            .get(&id)
-            .filter(|c| c.close_reason().is_none())
-            .cloned();
-        match live {
+        match self.live(id) {
             Some(conn) if relayed(&conn) == Some(false) => Path::Direct(conn),
             Some(_) => Path::Relayed,
             None => Path::Down,
@@ -368,11 +422,7 @@ impl MeshNode {
     }
 
     fn send_to(&self, id: EndpointId, packet: Bytes) {
-        let live = lock(&self.inner.conns)
-            .get(&id)
-            .filter(|c| c.close_reason().is_none())
-            .cloned();
-        if let Some(conn) = live {
+        if let Some(conn) = self.live(id) {
             self.send_packet(&conn, packet);
             return;
         }
@@ -397,15 +447,16 @@ impl MeshNode {
             let node = self.clone();
             tokio::spawn(async move {
                 let conn = node.connection(id).await;
+                if let Err(e) = &conn {
+                    debug!(error = %e, peer = %id, "dropping packets for unreachable peer");
+                    // Still pending meanwhile, so a busy sender can't redial
+                    // in a tight loop.
+                    tokio::time::sleep(REDIAL_DELAY).await;
+                }
                 let queued = lock(&node.inner.pending).remove(&id).unwrap_or_default();
-                match conn {
-                    Ok(conn) => {
-                        for packet in queued {
-                            node.send_packet(&conn, packet);
-                        }
-                    }
-                    Err(e) => {
-                        debug!(error = %e, peer = %id, "dropping packets for unreachable peer");
+                if let Ok(conn) = conn {
+                    for packet in queued {
+                        node.send_packet(&conn, packet);
                     }
                 }
             });
@@ -445,6 +496,7 @@ impl MeshNode {
         let Some(info) = packet::parse(&packet) else {
             return;
         };
+        let info = lock(&self.inner.fragments).resolve(peer_cred.device_id, &packet, info);
         let own = read(&self.inner.hello).1.clone();
         let from_exit =
             read(&self.inner.exit_peer).is_some_and(|exit| exit.as_bytes() == &peer_cred.device_id);
@@ -560,38 +612,78 @@ impl MeshNode {
         }
     }
 
+    /// One dial at a time per peer; everyone waiting shares the outcome.
     async fn connection(&self, id: EndpointId) -> anyhow::Result<Connection> {
-        if let Some(conn) = lock(&self.inner.conns)
-            .get(&id)
-            .filter(|c| c.close_reason().is_none())
-        {
-            return Ok(conn.clone());
+        if let Some(conn) = self.live(id) {
+            return Ok(conn);
         }
+        let asked = Instant::now();
+        let dialing = self.dialing(id);
+        let mut failed = dialing.lock().await;
+        if let Some(conn) = self.live(id) {
+            return Ok(conn);
+        }
+        if let Some((at, error)) = failed.as_ref()
+            && *at >= asked
+        {
+            bail!("{error}");
+        }
+        let conn = match self.connect(id).await {
+            Ok(conn) => Ok(conn),
+            // The peer turns ours down when it's connecting to us too.
+            Err(e) => self.live(id).ok_or_else(|| {
+                *failed = Some((Instant::now(), format!("{e:#}")));
+                e
+            }),
+        };
+        drop(failed);
+        conn
+    }
+
+    fn dialing(&self, id: EndpointId) -> Dialing {
+        Arc::clone(lock(&self.inner.dialing).entry(id).or_default())
+    }
+
+    async fn connect(&self, id: EndpointId) -> anyhow::Result<Connection> {
         let conn = self
             .inner
             .endpoint
             .connect(EndpointAddr::new(id), MESH_ALPN)
             .await
             .context("could not reach the peer")?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        self.send_hello(&mut send).await?;
-        let theirs = AuthFrame::decode(&recv.read_to_end(MAX_HELLO_LEN).await?)?;
+        let hello = async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            self.send_hello(&mut send).await?;
+            AuthFrame::decode(&recv.read_to_end(MAX_HELLO_LEN).await?)
+        };
+        let theirs = tokio::time::timeout(HANDSHAKE_TIMEOUT, hello)
+            .await
+            .context("the peer did not finish the handshake")??;
         let peer_cred = self.verify(&theirs, id)?;
         self.register(conn.clone(), peer_cred);
         Ok(conn)
     }
 
     async fn accept_loop(self) {
+        let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         loop {
             let incoming = tokio::select! {
                 () = self.inner.cancel.cancelled() => return,
                 incoming = self.inner.endpoint.accept() => incoming,
             };
             let Some(incoming) = incoming else { return };
+            let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
+                debug!("too many handshakes; refusing a mesh connection");
+                incoming.refuse();
+                continue;
+            };
             let node = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = node.accept(incoming).await {
-                    debug!(error = %e, "inbound mesh connection rejected");
+                let _permit = permit;
+                match tokio::time::timeout(HANDSHAKE_TIMEOUT, node.accept(incoming)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => debug!(error = %e, "inbound mesh connection rejected"),
+                    Err(_) => debug!("inbound mesh handshake timed out"),
                 }
             });
         }
@@ -600,6 +692,28 @@ impl MeshNode {
     async fn accept(&self, incoming: iroh::endpoint::Incoming) -> anyhow::Result<()> {
         let conn = incoming.await?;
         let id = conn.remote_id();
+        if !read(&self.inner.trust).peers.contains_key(id.as_bytes()) {
+            conn.close(1u32.into(), b"unauthorized");
+            bail!("peer is not in the netmap");
+        }
+        // When both sides dial at once, the lower id's connection stays: it
+        // waits for its own dial, the other side takes what comes in.
+        let dialing = self.dialing(id);
+        let mut crossed = false;
+        let _turn = match Arc::clone(&dialing).try_lock_owned() {
+            Ok(turn) => Some(turn),
+            Err(_) if self.inner.endpoint.id().as_bytes() < id.as_bytes() => {
+                crossed = true;
+                tokio::time::timeout(CROSSED_DIAL_WAIT, dialing.lock_owned())
+                    .await
+                    .ok()
+            }
+            Err(_) => None,
+        };
+        if crossed && self.live(id).is_some_and(|c| c.side().is_client()) {
+            conn.close(0u32.into(), b"crossed");
+            return Ok(());
+        }
         let (mut send, mut recv) = conn.accept_bi().await?;
         let theirs = AuthFrame::decode(&recv.read_to_end(MAX_HELLO_LEN).await?)?;
         let peer_cred = match self.verify(&theirs, id) {
@@ -627,21 +741,42 @@ impl MeshNode {
 
     fn register(&self, conn: Connection, peer_cred: MeshCred) {
         let id = conn.remote_id();
-        let old = lock(&self.inner.conns).insert(id, conn.clone());
+        let cred = Arc::new(RwLock::new(peer_cred));
+        let peer = Peer {
+            conn: conn.clone(),
+            cred: Arc::clone(&cred),
+        };
+        let old = lock(&self.inner.conns).insert(id, peer);
         if let Some(old) = old {
-            old.close(0u32.into(), b"replaced");
+            old.conn.close(0u32.into(), b"replaced");
         }
-        tokio::spawn(self.clone().serve(conn, peer_cred));
+        // The netmap may have changed since the credential was checked.
+        if !self.still_trusted(id, &read(&cred)) {
+            conn.close(2u32.into(), b"credential out of date");
+        }
+        tokio::spawn(self.clone().serve(conn, cred));
+    }
+
+    fn still_trusted(&self, id: EndpointId, cred: &MeshCred) -> bool {
+        read(&self.inner.trust)
+            .peers
+            .get(id.as_bytes())
+            .is_some_and(|device| is_current(cred, device))
     }
 
     /// Either side may open streams on a connection, whoever dialed it.
-    async fn serve(self, conn: Connection, peer_cred: MeshCred) {
+    async fn serve(self, conn: Connection, peer_cred: Arc<RwLock<MeshCred>>) {
         loop {
             let (send, recv) = tokio::select! {
                 () = self.inner.cancel.cancelled() => return,
                 datagram = conn.read_datagram() => match datagram {
                     Ok(packet) => {
-                        self.route_in(packet, &peer_cred, &conn);
+                        let cred = read(&peer_cred).clone();
+                        if expired(&cred) {
+                            conn.close(3u32.into(), b"credential expired");
+                            break;
+                        }
+                        self.route_in(packet, &cred, &conn);
                         continue;
                     }
                     Err(_) => break,
@@ -652,21 +787,9 @@ impl MeshNode {
                 },
             };
             let node = self.clone();
-            let peer_cred = peer_cred.clone();
-            let allowed = move |port| {
-                let own = read(&node.inner.hello).1.clone();
-                let trust = read(&node.inner.trust);
-                flow_allowed(
-                    trust.policy.as_ref(),
-                    &peer_cred,
-                    &own,
-                    packet::PROTO_TCP,
-                    port,
-                )
-            };
-            let services = self.inner.services.clone();
+            let (conn, peer_cred) = (conn.clone(), Arc::clone(&peer_cred));
             tokio::spawn(async move {
-                if let Err(e) = forward(send, recv, allowed, services.as_deref()).await {
+                if let Err(e) = node.serve_stream(send, recv, &conn, &peer_cred).await {
                     debug!(error = %e, "mesh forward ended");
                 }
             });
@@ -674,10 +797,39 @@ impl MeshNode {
         let mut conns = lock(&self.inner.conns);
         if conns
             .get(&conn.remote_id())
-            .is_some_and(|c| c.stable_id() == conn.stable_id())
+            .is_some_and(|p| p.conn.stable_id() == conn.stable_id())
         {
             conns.remove(&conn.remote_id());
         }
+    }
+
+    async fn serve_stream(
+        &self,
+        send: SendStream,
+        mut recv: RecvStream,
+        conn: &Connection,
+        peer_cred: &RwLock<MeshCred>,
+    ) -> anyhow::Result<()> {
+        let mut header = [0u8; 4];
+        recv.read_exact(&mut header).await?;
+        if header == RENEW_HEADER {
+            let frame = AuthFrame::decode(&recv.read_to_end(MAX_HELLO_LEN).await?)?;
+            let renewed = self.verify(&frame, conn.remote_id())?;
+            *write(peer_cred) = renewed;
+            return Ok(());
+        }
+        let port = parse_forward_header(header).context("unknown forward header")?;
+        let cred = read(peer_cred).clone();
+        if expired(&cred) {
+            conn.close(3u32.into(), b"credential expired");
+            return Ok(());
+        }
+        let allowed = {
+            let own = read(&self.inner.hello).1.clone();
+            let trust = read(&self.inner.trust);
+            flow_allowed(trust.policy.as_ref(), &cred, &own, packet::PROTO_TCP, port)
+        };
+        forward(send, recv, port, allowed, self.inner.services.as_deref()).await
     }
 
     async fn follow_netmap(self) {
@@ -722,14 +874,18 @@ impl MeshNode {
             }
         };
         seed_lookup(&self.inner.lookup, &netmap);
-        lock(&self.inner.conns).retain(|id, conn| {
-            let keep = trust.peers.contains_key(id.as_bytes());
+        lock(&self.inner.dialing).retain(|id, _| trust.peers.contains_key(id.as_bytes()));
+        *write(&self.inner.trust) = trust;
+        // Gone, or no longer who its credential says: the peer has to connect
+        // again with a new one.
+        lock(&self.inner.conns).retain(|id, peer| {
+            let keep = self.still_trusted(*id, &read(&peer.cred));
             if !keep {
-                conn.close(2u32.into(), b"removed from mesh");
+                peer.conn
+                    .close(2u32.into(), b"removed or changed in the mesh");
             }
             keep
         });
-        *write(&self.inner.trust) = trust;
         self.resolve_exit(&netmap);
         self.inner.netmap.send_replace(netmap);
     }
@@ -787,20 +943,56 @@ impl MeshNode {
         }
     }
 
-    /// Re-fetch our own credential at half its lifetime.
+    /// Re-fetch our own credential at half its lifetime, or once the netmap
+    /// contradicts it: peers refuse it from then on.
     async fn refresh_cred(self) {
+        let mut netmap = self.inner.netmap.subscribe();
         loop {
-            let not_after = read(&self.inner.hello).1.not_after_ms;
-            let wait = Duration::from_millis(not_after.saturating_sub(now_ms()) / 2)
-                .max(Duration::from_secs(30));
+            let own = read(&self.inner.hello).1.clone();
+            let wait = Duration::from_millis(own.not_after_ms.saturating_sub(now_ms()) / 2)
+                .max(RENEW_DELAY);
+            let outdated = async {
+                drop(netmap.wait_for(|m| !is_current(&own, &m.this_device)).await);
+            };
             tokio::select! {
                 () = self.inner.cancel.cancelled() => return,
                 () = tokio::time::sleep(wait) => {}
+                () = outdated => {}
             }
             match self.inner.client.cred().await.and_then(|c| hello_frame(&c)) {
-                Ok(hello) => *write(&self.inner.hello) = hello,
+                Ok(hello) => self.renew(hello),
                 Err(e) => warn!(error = %e, "credential refresh failed; will retry"),
             }
+            // The netmap can lag behind a credential, or the hub be down.
+            let current = {
+                let own = read(&self.inner.hello);
+                is_current(&own.1, &self.inner.netmap.borrow().this_device)
+            };
+            if !current {
+                tokio::select! {
+                    () = self.inner.cancel.cancelled() => return,
+                    () = tokio::time::sleep(RENEW_DELAY) => {}
+                }
+            }
+        }
+    }
+
+    /// Hand the new credential to connected peers, so long-lived connections
+    /// outlast the old one.
+    fn renew(&self, hello: (AuthFrame, MeshCred)) {
+        *write(&self.inner.hello) = hello;
+        for peer in lock(&self.inner.conns).values() {
+            let (node, conn) = (self.clone(), peer.conn.clone());
+            tokio::spawn(async move {
+                let sent = async {
+                    let (mut send, _recv) = conn.open_bi().await?;
+                    send.write_all(&RENEW_HEADER).await?;
+                    node.send_hello(&mut send).await
+                };
+                if let Err(e) = sent.await {
+                    debug!(error = %e, "could not renew the credential with a peer");
+                }
+            });
         }
     }
 }
@@ -810,13 +1002,11 @@ impl MeshNode {
 async fn forward(
     mut send: SendStream,
     mut recv: RecvStream,
-    allowed: impl FnOnce(u16) -> bool,
+    port: u16,
+    allowed: bool,
     services: Option<&HashMap<u16, String>>,
 ) -> anyhow::Result<()> {
-    let mut header = [0u8; 4];
-    recv.read_exact(&mut header).await?;
-    let port = parse_forward_header(header).context("unknown forward header")?;
-    if !allowed(port) {
+    if !allowed {
         send.write_all(&[ForwardStatus::Denied as u8]).await?;
         return Ok(());
     }
@@ -883,6 +1073,10 @@ impl Flow {
     }
 }
 
+fn expired(cred: &MeshCred) -> bool {
+    cred.not_after_ms <= now_ms()
+}
+
 fn seed_lookup(lookup: &MemoryLookup, netmap: &Netmap) {
     for peer in &netmap.peers {
         if let Some(addr) = peer.endpoint.clone() {
@@ -933,7 +1127,298 @@ fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use fips204::ml_dsa_65;
+    use fips204::traits::{KeyGen, SerDes, Signer};
+    use serde_json::json;
+    use towonel_common::identity::{TenantId, TenantKeypair};
+    use towonel_common::mesh::{MESH_CRED_SIGN_CONTEXT, MESH_CRED_VERSION};
+
     use super::*;
+
+    const HOUR_MS: u64 = 3_600_000;
+
+    /// Signs credentials and builds netmaps like the hub, without the HTTP.
+    struct Hub {
+        key: ml_dsa_65::PrivateKey,
+        public_key_b64: String,
+        tenant: TenantId,
+        devices: Vec<Device>,
+    }
+
+    impl Hub {
+        fn new() -> Self {
+            let (public, key) = ml_dsa_65::KG::try_keygen().unwrap();
+            Self {
+                key,
+                public_key_b64: B64.encode(public.into_bytes()),
+                tenant: TenantKeypair::generate().id(),
+                devices: Vec::new(),
+            }
+        }
+
+        fn hello(&self, device: usize, not_after_ms: u64) -> (AuthFrame, MeshCred) {
+            let device = &self.devices[device];
+            let cred = MeshCred {
+                version: MESH_CRED_VERSION,
+                kid: 1,
+                device_id: crate::peer::device_id_bytes(&device.device_id).unwrap(),
+                tenant_id: self.tenant,
+                ipv4: device.ipv4.parse().unwrap(),
+                ipv6: device.ipv6.parse().unwrap(),
+                tags: device.tags.clone(),
+                owner: device.owner.clone(),
+                not_after_ms,
+            };
+            let cred_cbor = cred.to_cbor().unwrap();
+            let sig = self
+                .key
+                .try_sign(&cred_cbor, MESH_CRED_SIGN_CONTEXT)
+                .unwrap();
+            let frame = AuthFrame {
+                kid: 1,
+                cred_cbor,
+                sig,
+            };
+            (frame, cred)
+        }
+
+        fn netmap(&self, device: usize) -> Netmap {
+            let mut peers = self.devices.clone();
+            let this_device = peers.remove(device);
+            serde_json::from_value(json!({
+                "tenant_id": self.tenant.to_string(),
+                "self": this_device,
+                "peers": peers,
+                "hub_keys": [{"kid": 1, "public_key_b64": self.public_key_b64}],
+                "relay_url": null,
+            }))
+            .unwrap()
+        }
+
+        /// Two connected-to-nothing nodes, the lower device id first.
+        async fn pair(&mut self) -> [MeshNode; 2] {
+            let mut keys = [1, 2].map(|seed| iroh::SecretKey::from([seed; 32]));
+            keys.sort_by_key(|k| *k.public().as_bytes());
+            let mut endpoints = Vec::new();
+            for (i, key) in keys.iter().enumerate() {
+                let lookup = MemoryLookup::new();
+                let endpoint = Endpoint::builder(Minimal)
+                    .secret_key(key.clone())
+                    .alpns(vec![MESH_ALPN.to_vec()])
+                    .relay_mode(RelayMode::Disabled)
+                    .address_lookup(lookup.clone())
+                    .clear_ip_transports()
+                    .bind_addr("127.0.0.1:0")
+                    .unwrap()
+                    .bind()
+                    .await
+                    .unwrap();
+                let addr = EndpointAddr::new(endpoint.id())
+                    .with_ip_addr(endpoint.bound_sockets().into_iter().next().unwrap());
+                self.devices.push(
+                    serde_json::from_value(json!({
+                        "device_id": hex::encode(key.public().as_bytes()),
+                        "name": format!("node{i}"), "os": null,
+                        "ipv4": format!("100.64.0.{}", i + 1), "ipv6": format!("fd00::{}", i + 1),
+                        "tags": [], "owner": "alice", "key_expires_at_ms": null,
+                        "created_at_ms": 0, "last_seen_at_ms": null, "endpoint": addr,
+                    }))
+                    .unwrap(),
+                );
+                endpoints.push((endpoint, lookup));
+            }
+            let mut endpoints = endpoints.into_iter();
+            [0, 1].map(|i| {
+                let (endpoint, lookup) = endpoints.next().unwrap();
+                let netmap = self.netmap(i);
+                seed_lookup(&lookup, &netmap);
+                let node = MeshNode::new(
+                    endpoint,
+                    MeshClient::new("http://127.0.0.1:1", keys[i].clone()).unwrap(),
+                    lookup,
+                    netmap.clone(),
+                    Trust::from_netmap(&netmap).unwrap(),
+                    self.hello(i, now_ms() + HOUR_MS),
+                    None,
+                );
+                tokio::spawn(node.clone().accept_loop());
+                node
+            })
+        }
+    }
+
+    fn id(node: &MeshNode) -> EndpointId {
+        node.inner.endpoint.id()
+    }
+
+    async fn eventually(what: &str, check: impl Fn() -> bool + Send + Sync) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    fn udp(src: &str, dst: &str, dst_port: u16) -> Vec<u8> {
+        let (src, dst): (Ipv4Addr, Ipv4Addr) = (src.parse().unwrap(), dst.parse().unwrap());
+        let mut p = vec![0x45, 0, 0, 44, 0, 7, 0, 0, 64, packet::PROTO_UDP, 0, 0];
+        p.extend_from_slice(&src.octets());
+        p.extend_from_slice(&dst.octets());
+        p.extend_from_slice(&5000u16.to_be_bytes());
+        p.extend_from_slice(&dst_port.to_be_bytes());
+        p.resize(44, 0);
+        p
+    }
+
+    #[tokio::test]
+    async fn concurrent_dials_share_one_connection() {
+        let [a, b] = Hub::new().pair().await;
+        let (one, two, three) = tokio::join!(
+            a.connection(id(&b)),
+            a.connection(id(&b)),
+            a.connection(id(&b))
+        );
+        let one = one.unwrap();
+        assert_eq!(one.stable_id(), two.unwrap().stable_id());
+        assert_eq!(one.stable_id(), three.unwrap().stable_id());
+        assert!(one.close_reason().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crossed_dials_settle_on_one_connection() {
+        for _ in 0..10 {
+            let [low, high] = Hub::new().pair().await;
+            let (from_low, from_high) =
+                tokio::join!(low.connection(id(&high)), high.connection(id(&low)));
+            let (from_low, from_high) = (from_low.unwrap(), from_high.unwrap());
+            // Whatever a caller got must keep working.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(from_low.close_reason().is_none());
+            assert!(from_high.close_reason().is_none());
+            assert_ne!(from_low.side(), from_high.side(), "two connections");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_peer_replaces_its_old_connection() {
+        let [low, high] = Hub::new().pair().await;
+        let old = low.connection(id(&high)).await.unwrap();
+        eventually("not registered", || high.live(id(&low)).is_some()).await;
+        // The higher id forgot everything, as after a crash.
+        lock(&high.inner.conns).clear();
+        let new = high.connection(id(&low)).await.unwrap();
+        eventually("old connection kept", || old.close_reason().is_some()).await;
+        assert!(new.close_reason().is_none());
+        assert!(low.live(id(&high)).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_changed_peer_has_to_present_a_new_credential() {
+        let mut hub = Hub::new();
+        let [a, b] = hub.pair().await;
+        let conn = a.connection(id(&b)).await.unwrap();
+        a.apply_netmap(hub.netmap(0));
+        assert!(conn.close_reason().is_none(), "nothing changed");
+
+        hub.devices[1].tags = vec!["tag:server".into()];
+        a.apply_netmap(hub.netmap(0));
+        assert!(conn.close_reason().is_some());
+        let err = a.connection(id(&b)).await.unwrap_err();
+        assert!(err.to_string().contains("out of date"), "{err}");
+
+        b.renew(hub.hello(1, now_ms() + HOUR_MS));
+        a.connection(id(&b)).await.unwrap();
+
+        hub.devices[1].key_expires_at_ms = Some(0);
+        a.apply_netmap(hub.netmap(0));
+        assert!(a.live(id(&b)).is_none(), "expired key kept its connection");
+    }
+
+    #[tokio::test]
+    async fn an_expired_credential_ends_the_connection() {
+        let mut hub = Hub::new();
+        let [a, b] = hub.pair().await;
+        *write(&b.inner.hello) = hub.hello(1, now_ms() + 1_000);
+        let conn = b.connection(id(&a)).await.unwrap();
+        eventually("not registered", || a.live(id(&b)).is_some()).await;
+        let (_to_mesh, mut inbox) = a.packet_channel();
+        let packet = Bytes::from(udp("100.64.0.2", "100.64.0.1", 53));
+        conn.send_datagram(packet.clone()).unwrap();
+        assert_eq!(inbox.recv().await.unwrap(), packet);
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert!(a.live(id(&b)).is_none());
+        conn.send_datagram(packet).unwrap();
+        eventually("still connected", || conn.close_reason().is_some()).await;
+        assert!(inbox.try_recv().is_err(), "delivered after expiry");
+    }
+
+    #[tokio::test]
+    async fn a_renewed_credential_keeps_the_connection() {
+        let mut hub = Hub::new();
+        let [a, b] = hub.pair().await;
+        *write(&b.inner.hello) = hub.hello(1, now_ms() + 1_500);
+        let conn = b.connection(id(&a)).await.unwrap();
+        eventually("not registered", || a.live(id(&b)).is_some()).await;
+        b.renew(hub.hello(1, now_ms() + HOUR_MS));
+        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        assert!(a.live(id(&b)).is_some(), "the old expiry still applies");
+        assert!(conn.close_reason().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_silent_handshake_times_out() {
+        let [a, b] = Hub::new().pair().await;
+        let conn = b
+            .inner
+            .endpoint
+            .connect(EndpointAddr::new(id(&a)), MESH_ALPN)
+            .await
+            .unwrap();
+        tokio::time::timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(3), conn.closed())
+            .await
+            .expect("the handshake was left open");
+    }
+
+    #[tokio::test]
+    async fn fragments_follow_the_first_ones_verdict() {
+        let mut hub = Hub::new();
+        let [a, b] = hub.pair().await;
+        let mut netmap = hub.netmap(0);
+        netmap.policy = Some(
+            serde_json::from_value(json!({
+                "rules": [{"from": ["*"], "to": ["*"], "proto": "udp", "ports": ["53"]}]
+            }))
+            .unwrap(),
+        );
+        a.apply_netmap(netmap);
+        let conn = b.connection(id(&a)).await.unwrap();
+        let (_to_mesh, mut inbox) = a.packet_channel();
+        let halves = |port, packet_id| {
+            let whole = udp("100.64.0.2", "100.64.0.1", port);
+            [(0x2000u16, 20..36), (2, 36..44)].map(|(flags, body)| {
+                let mut p = whole[..20].to_vec();
+                p[3] = u8::try_from(20 + body.len()).unwrap();
+                p[5] = packet_id;
+                p[6..8].copy_from_slice(&flags.to_be_bytes());
+                p.extend_from_slice(&whole[body]);
+                Bytes::from(p)
+            })
+        };
+        let allowed = halves(53, 1);
+        for packet in halves(22, 2).into_iter().chain(allowed.clone()) {
+            conn.send_datagram(packet).unwrap();
+        }
+        for want in allowed {
+            let got = tokio::time::timeout(Duration::from_secs(3), inbox.recv()).await;
+            assert_eq!(got.expect("a fragment was dropped").unwrap(), want);
+        }
+        inbox.try_recv().unwrap_err();
+    }
 
     #[test]
     fn overlay_addresses_are_stripped_from_endpoints() {
