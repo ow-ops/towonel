@@ -123,8 +123,8 @@ impl FromRequestParts<Arc<AppState>> for Principal {
 
 /// Whether a browser sent this request from another site. `SameSite=Lax` lets
 /// the cookie through from sibling subdomains, which may be tenants' sites.
-/// Neither header means the caller isn't a browser, such as a CLI. Requests the
-/// console relays aren't covered: it doesn't pass these headers on.
+/// Neither header means the caller isn't a browser, such as a CLI. The console
+/// forwards both headers.
 fn is_cross_origin(headers: &HeaderMap, state: &AppState) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return site != "same-origin" && site != "none";
