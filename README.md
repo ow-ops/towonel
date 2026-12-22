@@ -65,6 +65,10 @@ iroh QUIC binds to UDP `51820` by default; override with
 `TOWONEL_EDGE_IROH_PORT` if you need a different port (remember to
 update the `-p` mapping too).
 
+One client address may hold a quarter of the edge's TCP connections. If a
+load balancer without PROXY protocol, or SNAT, puts all clients behind one
+address, raise this with `TOWONEL_EDGE_MAX_CONNECTIONS_PER_SOURCE`.
+
 #### Agents on networks that block UDP
 
 QUIC needs UDP. For agents behind a firewall or proxy that only passes
@@ -230,6 +234,10 @@ TCP services forward bytes unchanged by default. Set `proxy_protocol` to
 `"v2"` when the origin accepts HAProxy PROXY protocol v2 and needs the real
 client source and destination addresses.
 
+The hub refuses ports towonel listens on itself (TCP `80`, `443`, `4443`,
+`8443`; UDP `51820`), and a port held by one tenant to every other tenant, on
+all edge IPs.
+
 Each agent boot reconciles the hub against the agent's env: added
 entries are upserted, removed entries are deleted, and stale agent IDs
 for the tenant are revoked. The env is the source of truth — run at
@@ -255,7 +263,7 @@ namespaces, so `2222/tcp` and `2222/udp` can coexist.
 ```bash
 TOWONEL_AGENT_UDP_SERVICES='[
   {"name":"dns",        "origin":"127.0.0.1:5353",   "listen_port":5353},
-  {"name":"wireguard",  "origin":"10.0.0.1:51820",   "listen_port":51820, "idle_timeout_secs":120}
+  {"name":"wireguard",  "origin":"10.0.0.1:51820",   "listen_port":51830, "idle_timeout_secs":120}
 ]'
 ```
 
@@ -485,7 +493,8 @@ other and tagged devices; tagged devices only answer.
 A Linux device offers itself with `mesh up --advertise-exit-node`. Once a
 tunnel member approves it, other devices send their internet traffic
 through it with `mesh up --exit-node <device>`. Exit traffic never goes
-through the relay, and exits only forward to public addresses. Hubs refuse
+through the relay, and exits only forward to public addresses outside
+their own networks. An exit needs the `nft` and `ip` tools. Hubs refuse
 exit nodes unless `TOWONEL_HUB_MESH_EXIT_NODES_ENABLED=true`.
 
 ### Agents on the network
@@ -642,8 +651,9 @@ account, so `TOWONEL_HUB_LDAP_USER_FILTER` decides who may sign in, e.g.
 `(&(uid={username})(memberOf=cn=towonel,ou=groups,dc=example,dc=org))`.
 Active Directory uses `sAMAccountName` and `objectGUID`. The directory is only consulted at sign-in: removing a user from it does not
 end their sessions or API keys, so disable them in towonel too
-(`POST /v1/users/{id}/disable`; `POST /v1/users/{id}/enable` restores
-the account and its API keys).
+(`POST /v1/users/{id}/disable`, which also stops their tunnels;
+`POST /v1/users/{id}/enable` restores the account, its API keys and its
+tunnels).
 
 | Variable                          | Default                                    | Description                                                                |
 | --------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------- |
