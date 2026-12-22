@@ -46,6 +46,8 @@ fn configure_edge_link_socket(stream: &TcpStream) {
 
 const MAX_INFLIGHT_CONTROL: usize = 32;
 
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 pub type LinkPsk = [u8; 32];
 
 pub struct EdgeLinkServer {
@@ -92,7 +94,16 @@ impl EdgeLinkServer {
                     return Ok(());
                 }
                 accept = listener.accept() => {
-                    let (stream, peer) = accept?;
+                    let (stream, peer) = match accept {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            // Transient (EMFILE, ECONNABORTED): edges must
+                            // still be able to reconnect afterwards.
+                            warn!(error = %e, "edge_link accept failed; retrying");
+                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                            continue;
+                        }
+                    };
                     let psk_clone = Arc::clone(&psk);
                     let state_clone = Arc::clone(&state);
                     let handler_clone = Arc::clone(&control_handler);

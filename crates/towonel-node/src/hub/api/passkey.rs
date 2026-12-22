@@ -13,18 +13,20 @@ use webauthn_rs::prelude::{
 };
 
 use crate::hub::auth::middleware::Principal;
-use crate::hub::auth::{password, session};
+use crate::hub::auth::session;
 use crate::hub::db::admin_actions::NewAdminAction;
+use crate::hub::db::login_challenges::LoginChallengeRow;
 use crate::hub::db::user_passkeys::NewPasskey;
 
 use super::auth::{
-    client_ip_key, issue_session_response, reauth_rate_limited, record_login_failure,
+    client_ip_key, forgive_login_failures, issue_session_response, reauth_rate_limited,
+    reauthenticate, record_login_failure,
 };
 use super::signup_invites::{now_ms_i64, random_code};
-use super::twofa::verify_code_or_backup;
+use super::twofa::check_second_factor;
 use super::{
-    AppState, LOGIN_MAX_FAILURES, TWOFA_MAX_ATTEMPTS_PER_CHALLENGE, error_response, internal_error,
-    invalid_request, json_ok, unauthorized, user_required,
+    AppState, TWOFA_MAX_ATTEMPTS_PER_CHALLENGE, error_response, internal_error, invalid_request,
+    json_ok, unauthorized, user_required,
 };
 
 const PASSKEY_NS: Uuid = Uuid::from_u128(0x6b_a7_b8_11_9d_ad_11_d1_80_b4_00_c0_4f_d4_30_c8);
@@ -132,6 +134,8 @@ pub(super) async fn post_register_begin(
 pub(super) struct RegisterFinishRequest {
     challenge_id: String,
     name: String,
+    /// Accounts without a password need a recent sign-in instead.
+    #[serde(default)]
     password: String,
     /// `WebAuthn` credential from `navigator.credentials.create()`.
     #[schema(value_type = Object)]
@@ -162,20 +166,13 @@ pub(super) async fn post_register_finish(
         return user_required("user session required");
     };
     let ip_key = client_ip_key(&state.trusted_proxies, &peer, &headers);
-    if let Some(resp) = reauth_rate_limited(&state, &ip_key).await {
-        return resp;
-    }
     let name = body.name.trim().to_string();
     if name.is_empty() || name.len() > 64 {
         return invalid_request("name must be 1-64 characters");
     }
     // Fresh password so a session-hijack can't plant a backdoor credential.
-    if !matches!(
-        password::verify(&body.password, &user.password_hash).await,
-        Ok(true)
-    ) {
-        record_login_failure(&state, &user.email, &ip_key).await;
-        return unauthorized("invalid credentials");
+    if let Err(resp) = reauthenticate(&state, user, &body.password, &headers, &ip_key).await {
+        return resp;
     }
     let Some(reg_state) = state.passkey_reg_states.remove(&body.challenge_id).await else {
         return error_response(
@@ -235,6 +232,8 @@ pub(super) async fn post_register_finish(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub(super) struct DeletePasskeyRequest {
+    /// Accounts without a password need a recent sign-in instead.
+    #[serde(default)]
     password: String,
     /// TOTP/backup code, required when the account also has TOTP enabled.
     #[serde(default)]
@@ -267,24 +266,26 @@ pub(super) async fn delete_passkey(
         return user_required("user session required");
     };
     let ip_key = client_ip_key(&state.trusted_proxies, &peer, &headers);
-    if let Some(resp) = reauth_rate_limited(&state, &ip_key).await {
-        return resp;
-    }
     // Mirrors twofa::post_disable: password + existing factor so a session
     // hijack can't silently strip 2FA.
-    if !matches!(
-        password::verify(&body.password, &user.password_hash).await,
-        Ok(true)
-    ) {
-        record_login_failure(&state, &user.email, &ip_key).await;
-        return unauthorized("invalid credentials");
+    if let Err(resp) = reauthenticate(&state, user, &body.password, &headers, &ip_key).await {
+        return resp;
     }
-    if let Ok(Some(totp_row)) = state.db.find_user_totp(&user.id).await
-        && totp_row.confirmed_at_ms.is_some()
-    {
-        let code = body.code.as_deref().unwrap_or("").trim();
-        if code.is_empty() || !verify_code_or_backup(&state, user, &totp_row, code).await {
-            return unauthorized("invalid code");
+    match state.db.find_user_totp(&user.id).await {
+        Ok(Some(totp_row)) if totp_row.confirmed_at_ms.is_some() => {
+            // An empty code asks whether one is needed; it isn't a guess.
+            let code = body.code.as_deref().unwrap_or("").trim();
+            if code.is_empty() {
+                return unauthorized("invalid code");
+            }
+            if let Err(resp) = check_second_factor(&state, user, &totp_row, code, &ip_key).await {
+                return resp;
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(error = %e, "find_user_totp failed");
+            return internal_error();
         }
     }
     let deleted = match state.db.delete_passkey(&id, &user.id).await {
@@ -342,14 +343,8 @@ pub(super) async fn post_authenticate_begin(
     axum::Json(body): axum::Json<AuthenticateBeginRequest>,
 ) -> Response {
     let ip_key = client_ip_key(&state.trusted_proxies, &peer, &headers);
-    if let Some(counter) = state.ip_login_limiter.get(&ip_key).await
-        && counter.load(std::sync::atomic::Ordering::Relaxed) >= LOGIN_MAX_FAILURES
-    {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many failed attempts from this IP; try again later",
-        );
+    if let Some(resp) = reauth_rate_limited(&state, &ip_key).await {
+        return resp;
     }
 
     let Some((challenge_id, token_hash)) = session::parse(body.challenge_token.trim()) else {
@@ -443,14 +438,8 @@ pub(super) async fn post_authenticate_finish(
     axum::Json(body): axum::Json<AuthenticateFinishRequest>,
 ) -> Response {
     let ip_key = client_ip_key(&state.trusted_proxies, &peer, &headers);
-    if let Some(counter) = state.ip_login_limiter.get(&ip_key).await
-        && counter.load(std::sync::atomic::Ordering::Relaxed) >= LOGIN_MAX_FAILURES
-    {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many failed attempts from this IP; try again later",
-        );
+    if let Some(resp) = reauth_rate_limited(&state, &ip_key).await {
+        return resp;
     }
 
     let Some((challenge_id, token_hash)) = session::parse(body.challenge_token.trim()) else {
@@ -480,12 +469,12 @@ pub(super) async fn post_authenticate_finish(
         .remove(&body.passkey_challenge_id)
         .await
     else {
-        bump_passkey_attempt(&state, &login_challenge.id, &ip_key, now).await;
+        bump_passkey_attempt(&state, &login_challenge, &ip_key, now).await;
         return unauthorized("invalid or expired challenge");
     };
 
     if stored_user_id != login_challenge.user_id {
-        bump_passkey_attempt(&state, &login_challenge.id, &ip_key, now).await;
+        bump_passkey_attempt(&state, &login_challenge, &ip_key, now).await;
         return unauthorized("invalid or expired challenge");
     }
 
@@ -499,12 +488,12 @@ pub(super) async fn post_authenticate_finish(
             // the credential, write an audit record, and treat as a hard
             // failure (the user must re-enroll).
             handle_possible_clone(&state, &login_challenge.user_id, &body.credential, now).await;
-            bump_passkey_attempt(&state, &login_challenge.id, &ip_key, now).await;
+            bump_passkey_attempt(&state, &login_challenge, &ip_key, now).await;
             return unauthorized("passkey authentication failed");
         }
         Err(e) => {
             warn!(error = %e, "finish_passkey_authentication failed");
-            bump_passkey_attempt(&state, &login_challenge.id, &ip_key, now).await;
+            bump_passkey_attempt(&state, &login_challenge, &ip_key, now).await;
             return unauthorized("passkey authentication failed");
         }
     };
@@ -561,7 +550,7 @@ pub(super) async fn post_authenticate_finish(
         .twofa_attempt_limiter
         .invalidate(&login_challenge.id)
         .await;
-    state.ip_login_limiter.invalidate(&ip_key).await;
+    forgive_login_failures(&state, &passkey_account(&login_challenge.user_id), &ip_key).await;
 
     let user = match state.db.find_user_by_id(&login_challenge.user_id).await {
         Ok(Some(u)) if u.disabled_at_ms.is_none() => u,
@@ -619,17 +608,21 @@ async fn handle_possible_clone(
     }
 }
 
+fn passkey_account(user_id: &str) -> String {
+    format!("passkey:{user_id}")
+}
+
 /// Bumps IP + per-challenge counters; consumes the login challenge at the cap.
 async fn bump_passkey_attempt(
     state: &Arc<AppState>,
-    login_challenge_id: &str,
+    login_challenge: &LoginChallengeRow,
     ip_key: &str,
     now: i64,
 ) {
-    record_login_failure(state, "<passkey>", ip_key).await;
+    record_login_failure(state, &passkey_account(&login_challenge.user_id), ip_key).await;
     let attempts = state
         .twofa_attempt_limiter
-        .get_with(login_challenge_id.to_string(), async {
+        .get_with(login_challenge.id.clone(), async {
             Arc::new(std::sync::atomic::AtomicU32::new(0))
         })
         .await
@@ -638,7 +631,7 @@ async fn bump_passkey_attempt(
     if attempts >= TWOFA_MAX_ATTEMPTS_PER_CHALLENGE
         && let Err(e) = state
             .db
-            .consume_login_challenge(login_challenge_id, now)
+            .consume_login_challenge(&login_challenge.id, now)
             .await
     {
         warn!(error = %e, "consume_login_challenge after max passkey attempts failed");

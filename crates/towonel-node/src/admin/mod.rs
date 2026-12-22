@@ -5,6 +5,7 @@
 pub mod acme;
 pub mod edge;
 pub mod entry;
+pub mod healthcheck;
 pub mod invite;
 pub mod mesh;
 pub mod port;

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -5,6 +6,7 @@ use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::{Deserialize, Serialize};
+use towonel_common::hostname;
 use towonel_common::identity::{TenantId, TenantKeypair};
 use towonel_common::invite::{InviteToken, hash_invite_secret};
 use tracing::warn;
@@ -18,7 +20,7 @@ use crate::hub::db::tenant_ownership::NewTenantOwnership;
 use super::db::{InviteRow, InviteStatus, PendingInvite};
 use super::{
     AppState, Pagination, conflict, internal_error, invalid_request, json_ok, json_ok_paged,
-    not_found, paginate, parse_invite_id,
+    not_found, paginate, parse_invite_id, trigger_route_rebuild, withdraw_tenant,
 };
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -83,41 +85,63 @@ async fn check_invite_ownership(
     Ok(())
 }
 
-/// Reject if any candidate hostname is already claimed by an active policy
-/// pattern (skipping `skip_tenant`, used when adding to an existing invite) or
-/// reserved by another active invite. `originals` parallels `candidates_lower`
-/// for error messages. Returns the conflict/error response, or `None` if clear.
+/// Reject if any candidate hostname is already claimed by another tenant
+/// (`skip_tenant` is the one being added to). A wildcard and a name it covers
+/// also conflict, since the exact name takes the wildcard's traffic, unless
+/// both tenants have the same `owner` (`None`: created by the operator).
+/// `originals` parallels `candidates_lower` for error messages. Must run under
+/// the invite lock. Returns the conflict/error response, or `None` if clear.
 async fn check_hostname_conflicts(
     state: &AppState,
     candidates_lower: &[String],
     originals: &[String],
     skip_tenant: Option<&TenantId>,
+    owner: Option<&str>,
 ) -> Option<Response> {
-    {
-        let policy = state.policy.load();
-        for (h_lower, h_orig) in candidates_lower.iter().zip(originals.iter()) {
-            for (tenant, patterns) in policy.iter_patterns() {
-                if patterns.contains(h_lower) && skip_tenant != Some(tenant) {
-                    return Some(conflict(
-                        "hostname_conflict",
-                        format!("hostname `{h_orig}` is already owned by tenant {tenant}"),
-                    ));
-                }
-            }
-        }
-    }
-
-    match state.db.any_active_invite_claims(candidates_lower).await {
-        Ok(Some(h)) => Some(conflict(
-            "hostname_conflict",
-            format!("hostname `{h}` is already reserved by an active invite"),
-        )),
-        Ok(None) => None,
+    let (ownerships, active) = match tokio::try_join!(
+        state.db.list_all_tenant_ownerships(),
+        state.db.list_active_tenants()
+    ) {
+        Ok(r) => r,
         Err(e) => {
-            warn!(error = %e, "failed to check active invites");
-            Some(internal_error())
+            warn!(error = %e, "failed to load tenants for the hostname check");
+            return Some(internal_error());
+        }
+    };
+    let owners: HashMap<&[u8], &str> = ownerships
+        .iter()
+        .map(|o| (o.tenant_id.as_slice(), o.user_id.as_str()))
+        .collect();
+    let clash = |tenant: &TenantId, taken: &str| {
+        if skip_tenant == Some(tenant) {
+            return None;
+        }
+        let same_owner = owners.get(tenant.as_bytes().as_slice()).copied() == owner;
+        let taken = taken.to_lowercase();
+        let (_, original) = candidates_lower.iter().zip(originals).find(|(h, _)| {
+            **h == taken || (!same_owner && hostname::patterns_overlap(h, &taken))
+        })?;
+        Some(conflict(
+            "hostname_conflict",
+            format!("hostname `{original}` is already claimed by another tenant"),
+        ))
+    };
+    // Tenants of disabled users are only in the DB, static ones only in the policy.
+    let policy = state.policy.load_full();
+    let taken = policy
+        .iter_patterns()
+        .flat_map(|(t, patterns)| patterns.iter().map(move |p| (t, p)))
+        .chain(
+            active
+                .iter()
+                .flat_map(|t| t.hostnames.iter().map(move |h| (&t.tenant_id, h))),
+        );
+    for (tenant, pattern) in taken {
+        if let Some(resp) = clash(tenant, pattern) {
+            return Some(resp);
         }
     }
+    None
 }
 
 #[utoipa::path(
@@ -172,9 +196,9 @@ pub(super) async fn post_invite(
                 return invalid_request("owner_email must be non-empty when supplied");
             }
             match state.db.find_user_by_email(email).await {
-                Ok(Some(u)) => Some(u.id),
-                Ok(None) => {
-                    return not_found(format!("no user with email {email}"));
+                Ok(Some(u)) if u.disabled_at_ms.is_none() => Some(u.id),
+                Ok(_) => {
+                    return not_found(format!("no active user with email {email}"));
                 }
                 Err(e) => {
                     warn!(error = %e, "find_user_by_email failed");
@@ -188,8 +212,14 @@ pub(super) async fn post_invite(
     let _guard = state.invite_lock.lock().await;
 
     let candidates_lower: Vec<String> = req.hostnames.iter().map(|h| h.to_lowercase()).collect();
-    if let Some(resp) =
-        check_hostname_conflicts(&state, &candidates_lower, &req.hostnames, None).await
+    if let Some(resp) = check_hostname_conflicts(
+        &state,
+        &candidates_lower,
+        &req.hostnames,
+        None,
+        owner_user_id.as_deref(),
+    )
+    .await
     {
         return resp;
     }
@@ -714,12 +744,20 @@ pub(super) async fn post_invite_hostnames(
 
     let _guard = state.invite_lock.lock().await;
 
+    let owner = match state.db.find_owner_by_invite(&invite_id).await {
+        Ok(o) => o,
+        Err(e) => {
+            warn!(error = %e, "find_owner_by_invite failed");
+            return internal_error();
+        }
+    };
     let candidates_lower: Vec<String> = req.hostnames.iter().map(|h| h.to_lowercase()).collect();
     if let Some(resp) = check_hostname_conflicts(
         &state,
         &candidates_lower,
         &req.hostnames,
         Some(&row.tenant_id),
+        owner.as_ref().map(|o| o.user_id.as_str()),
     )
     .await
     {
@@ -733,10 +771,14 @@ pub(super) async fn post_invite_hostnames(
     {
         Ok(true) => {
             state.policy_update(|policy| {
-                for hostname in &req.hostnames {
-                    policy.add_hostname(&row.tenant_id, hostname);
+                // Absent while its owner is disabled.
+                if policy.is_known_tenant(&row.tenant_id) {
+                    for hostname in &req.hostnames {
+                        policy.add_hostname(&row.tenant_id, hostname);
+                    }
                 }
             });
+            trigger_route_rebuild(&state);
             json_ok(AddHostnamesResponse {
                 status: "ok",
                 hostnames: req.hostnames,
@@ -827,6 +869,7 @@ pub(super) async fn delete_invite_hostname(
             state.policy_update(|policy| {
                 policy.remove_hostname(&row.tenant_id, &hostname);
             });
+            trigger_route_rebuild(&state);
             let Some(updated_row) = state.db.get_invite(&invite_id).await.ok().flatten() else {
                 warn!("failed to fetch updated invite after removing hostname");
                 return internal_error();
@@ -894,7 +937,7 @@ pub(super) async fn delete_invite(
                 warn!(error = %e, tenant = %tid, "failed to persist tenant removal on invite revoke");
                 return internal_error();
             }
-            state.policy_update(|p| p.remove(&tid));
+            withdraw_tenant(&state, tid);
             json_ok(serde_json::json!({"status": "revoked"}))
         }
         Ok(false) => not_found("invite is already revoked or does not exist"),

@@ -172,6 +172,16 @@ impl Db {
             .filter(users::Column::Id.eq(user_id))
             .exec(&txn)
             .await?;
+        // The token was mailed there, so the address is proven too.
+        users::Entity::update_many()
+            .col_expr(
+                users::Column::EmailVerifiedAtMs,
+                sea_orm::sea_query::Expr::value(now_ms),
+            )
+            .filter(users::Column::Id.eq(user_id))
+            .filter(users::Column::EmailVerifiedAtMs.is_null())
+            .exec(&txn)
+            .await?;
         sessions::Entity::delete_many()
             .filter(sessions::Column::UserId.eq(user_id))
             .exec(&txn)

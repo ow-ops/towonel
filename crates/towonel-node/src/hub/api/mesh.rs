@@ -3,7 +3,6 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
@@ -26,13 +25,13 @@ use towonel_common::mesh::{DeviceId, MESH_CRED_VERSION, MeshCred, mesh_ipv6};
 use towonel_common::time::now_ms;
 use towonel_mesh::policy::Policy;
 
-use super::auth::{client_ip_key, new_id};
+use super::auth::{client_ip, new_id};
 use super::ports::authorize_tenant;
 use super::signup_invites::now_ms_i64;
 use super::{
     AGENT_REFRESH_MAX_PER_MIN, AppState, MAX_CLOCK_SKEW_MS, conflict, error_response, gone,
     internal_error, invalid_request, json_ok, json_with_status, not_found, unauthorized,
-    user_required,
+    user_required, within_rate_limit,
 };
 use crate::hub::auth::middleware::Principal;
 use crate::hub::auth::verify_signature_header;
@@ -842,13 +841,13 @@ pub(super) async fn put_policy(
     State(state): State<Arc<AppState>>,
     principal: Principal,
     Path(id): Path<String>,
-    axum::Json(body): axum::Json<serde_json::Value>,
+    body: Bytes,
 ) -> Response {
     let tenant_id = match tenant_for(&state, &principal, &id).await {
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let policy: Policy = match serde_json::from_value(body) {
+    let policy: Policy = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => return invalid_request(format!("invalid policy: {e}")),
     };
@@ -1177,10 +1176,25 @@ async fn netmap_event(state: &AppState, device_id: &DeviceId) -> anyhow::Result<
     let Some(device) = state.db.get_mesh_device(device_id).await? else {
         return Ok((Event::default().event("revoked").data("{}"), true));
     };
+    let suspended = !state.policy.load().is_known_tenant(&device.tenant_id);
+    if suspended
+        && state
+            .db
+            .list_tenant_removals()
+            .await?
+            .contains(&device.tenant_id)
+    {
+        return Ok((Event::default().event("revoked").data("{}"), true));
+    }
     if device.key_expires_at_ms.is_some_and(|t| t <= now_ms_i64()) {
         return Ok((Event::default().event("key_expired").data("{}"), true));
     }
-    let netmap = build_netmap(state, &device).await?;
+    let mut netmap = build_netmap(state, &device).await?;
+    if suspended {
+        // The owner is disabled. `revoked` is final to a device, so cut it off
+        // from its peers until they are enabled again.
+        netmap.peers.clear();
+    }
     Ok((Event::default().event("netmap").json_data(&netmap)?, false))
 }
 
@@ -1234,7 +1248,7 @@ pub(super) async fn post_device_code(
     };
     let name = sanitize_label(&req.name).unwrap_or_else(|| "device".to_string());
     let os = clean_os(req.os.as_deref());
-    let requester_ip = client_ip_key(&state.trusted_proxies, &peer, &headers);
+    let requester_ip = client_ip(&state.trusted_proxies, &peer, &headers).to_string();
     let now = now_ms_i64();
 
     let user_code = match new_user_code() {
@@ -1635,7 +1649,7 @@ async fn authenticated_device(
     body: &[u8],
 ) -> Result<MeshDeviceRow, Response> {
     let device_id = verify_device_request(state, headers, domain, body).await?;
-    if !check_rate_limit(state, device_id).await {
+    if !within_rate_limit(state, device_id, AGENT_REFRESH_MAX_PER_MIN).await {
         return Err(error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -1650,6 +1664,9 @@ async fn authenticated_device(
             return Err(internal_error());
         }
     };
+    if !state.policy.load().is_known_tenant(&device.tenant_id) {
+        return Err(unauthorized("device's tenant was removed or disabled"));
+    }
     let now = now_ms_i64();
     if device.key_expires_at_ms.is_some_and(|t| t <= now) {
         return Err(error_response(
@@ -1662,14 +1679,6 @@ async fn authenticated_device(
         warn!(error = %e, "touch_mesh_device failed");
     }
     Ok(device)
-}
-
-async fn check_rate_limit(state: &AppState, device_id: DeviceId) -> bool {
-    let counter: Arc<AtomicU32> = state
-        .refresh_limiter
-        .get_with(device_id, async { Arc::new(AtomicU32::new(0)) })
-        .await;
-    counter.fetch_add(1, Ordering::Relaxed) < AGENT_REFRESH_MAX_PER_MIN
 }
 
 fn enroll_response(state: &AppState, status: StatusCode, device: &MeshDeviceRow) -> Response {

@@ -20,6 +20,7 @@ pub struct SessionRow {
     pub id: String,
     pub user_id: String,
     pub expires_at_ms: i64,
+    pub created_at_ms: i64,
 }
 
 impl Db {
@@ -52,6 +53,7 @@ impl Db {
             id: m.id,
             user_id: m.user_id,
             expires_at_ms: m.expires_at_ms,
+            created_at_ms: m.created_at_ms,
         }))
     }
 

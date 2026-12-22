@@ -65,23 +65,9 @@ impl OwnershipPolicy {
             return false;
         };
 
-        for pattern in patterns {
-            if pattern == &lower {
-                return true; // exact match
-            }
-            // `*.example.eu` matches one label (`app.example.eu`) but not
-            // `evilexample.eu` (no dot boundary) nor `deep.app.example.eu`
-            // (matches the single-level wildcard `RouteTable::lookup` resolves).
-            if let Some(suffix) = pattern.strip_prefix("*.")
-                && let Some(prefix) = lower.strip_suffix(suffix)
-                && let Some(label) = prefix.strip_suffix('.')
-                && !label.is_empty()
-                && !label.contains('.')
-            {
-                return true;
-            }
-        }
-        false
+        patterns
+            .iter()
+            .any(|p| p == &lower || crate::hostname::wildcard_covers(p, &lower))
     }
 
     /// Add a hostname pattern to a tenant. Returns true if the pattern was newly added.

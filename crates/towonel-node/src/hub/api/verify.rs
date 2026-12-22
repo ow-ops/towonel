@@ -16,7 +16,7 @@ use utoipa::ToSchema;
 
 use crate::hub::db::auth_tokens::NewAuthToken;
 
-use super::{AppState, error_response, internal_error, json_ok};
+use super::{AppState, error_response, internal_error, json_ok, may_send_account_mail};
 
 const VERIFICATION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -86,7 +86,9 @@ pub(super) async fn post_resend(
     axum::Json(body): axum::Json<ResendRequest>,
 ) -> Response {
     let email = body.email.trim();
-    let email_key = email.to_lowercase();
+    if !may_send_account_mail(&state, "verify", email).await {
+        return generic_ok();
+    }
 
     // Spawn the DB+SMTP work so the response time is independent of whether
     // the email exists, closing the user-enumeration timing oracle.
@@ -104,14 +106,6 @@ pub(super) async fn post_resend(
         });
     }
 
-    let counter = state
-        .login_limiter
-        .get_with(email_key, async {
-            Arc::new(std::sync::atomic::AtomicU32::new(0))
-        })
-        .await;
-    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     generic_ok()
 }
 
@@ -121,25 +115,27 @@ pub(super) async fn post_resend(
     tag = "auth",
     params(("token" = String, Query, description = "Verification token from the emailed link")),
     responses(
-        (status = 200, description = "HTML confirmation page", content_type = "text/html"),
-        (status = 400, description = "Invalid or already-used link (HTML)", content_type = "text/html"),
+        (status = 200, description = "HTML page whose button verifies the address", content_type = "text/html"),
+        (status = 400, description = "Malformed link (HTML)", content_type = "text/html"),
     ),
 )]
-pub(super) async fn get_verify(
+pub(super) async fn get_verify(Query(q): Query<VerifyTokenQuery>) -> Response {
+    // Opening the link must not consume the token: mail scanners fetch it.
+    form_page("Verify your email", "verify/form", &q.token, "", "Verify")
+}
+
+/// The browser's side of [`get_verify`].
+pub(super) async fn post_verify_form(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<VerifyTokenQuery>,
+    axum::Form(body): axum::Form<VerifyPostRequest>,
 ) -> Response {
-    match consume(&state, &q.token).await {
+    match consume(&state, &body.token).await {
         ConsumeOutcome::Ok => html_page(
             StatusCode::OK,
             "Email verified",
             "Your email is verified. You can sign in now.",
         ),
-        ConsumeOutcome::Invalid => html_page(
-            StatusCode::BAD_REQUEST,
-            "Link expired",
-            "This link is invalid or has already been used. Request a fresh one from the sign-in page.",
-        ),
+        ConsumeOutcome::Invalid => link_expired_page(),
         ConsumeOutcome::Internal => html_page(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Something went wrong",
@@ -247,20 +243,59 @@ fn generic_ok() -> Response {
     }))
 }
 
-/// `&'static str` only: inputs are interpolated raw into HTML.
-fn html_page(status: StatusCode, heading: &'static str, body: &'static str) -> Response {
+pub(super) fn link_expired_page() -> Response {
+    html_page(
+        StatusCode::BAD_REQUEST,
+        "Link expired",
+        "This link is invalid or has already been used. Request a fresh one from the sign-in page.",
+    )
+}
+
+/// A page posting `token` and `fields` to `action`, relative to the page.
+pub(super) fn form_page(
+    heading: &'static str,
+    action: &'static str,
+    token: &str,
+    fields: &'static str,
+    button: &'static str,
+) -> Response {
+    // Interpolated raw into HTML, so only what `mint_token` produces.
+    let minted = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    if token.is_empty() || !token.bytes().all(minted) {
+        return link_expired_page();
+    }
+    html_page(
+        StatusCode::OK,
+        heading,
+        &format!(
+            "<form method=\"post\" action=\"{action}\">\
+             <input type=\"hidden\" name=\"token\" value=\"{token}\">{fields}\
+             <button>{button}</button></form>"
+        ),
+    )
+}
+
+/// `body` is interpolated raw into HTML: never pass user input.
+pub(super) fn html_page(status: StatusCode, heading: &'static str, body: &str) -> Response {
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{heading}</title>\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <style>body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:48px 16px;background:#f5f5f5;color:#111}}\
          .card{{max-width:440px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;border:1px solid #e5e5e5}}\
-         h1{{font-size:20px;margin:0 0 12px}}p{{font-size:15px;color:#444;margin:0;line-height:1.5}}</style>\
-         </head><body><div class=\"card\"><h1>{heading}</h1><p>{body}</p></div></body></html>",
+         h1{{font-size:20px;margin:0 0 12px}}.body{{font-size:15px;color:#444;line-height:1.5}}</style>\
+         </head><body><div class=\"card\"><h1>{heading}</h1><div class=\"body\">{body}</div></div></body></html>",
     );
     let mut resp = (status, Html(html)).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    // The page's own URL carries a token.
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }

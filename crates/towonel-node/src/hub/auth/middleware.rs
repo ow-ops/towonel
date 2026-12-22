@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, MatchedPath};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use towonel_common::time::now_ms;
 
@@ -83,9 +83,17 @@ impl FromRequestParts<Arc<AppState>> for Principal {
             .headers
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok())
-            && let Some(cookie_value) = session::extract_from_cookie_header(cookie_header)
+            && let Some(cookie_value) =
+                session::extract_from_cookie_header(cookie_header, state.use_secure_cookies)
             && let Some((session_id, token_hash)) = session::parse(cookie_value)
         {
+            if !parts.method.is_safe() && is_cross_origin(&parts.headers, state) {
+                return Err(error_response(
+                    StatusCode::FORBIDDEN,
+                    "cross_origin",
+                    "cross-origin request refused",
+                ));
+            }
             let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
             let row = state
                 .db
@@ -111,6 +119,26 @@ impl FromRequestParts<Arc<AppState>> for Principal {
 
         Err(unauthorized("authentication required"))
     }
+}
+
+/// Whether a browser sent this request from another site. `SameSite=Lax` lets
+/// the cookie through from sibling subdomains, which may be tenants' sites.
+/// Neither header means the caller isn't a browser: a CLI, or the console, which
+/// has to refuse cross-site requests before relaying them.
+fn is_cross_origin(headers: &HeaderMap, state: &AppState) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site != "same-origin" && site != "none";
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return false;
+    };
+    let Some(origin) = origin.to_str().ok().and_then(|o| url::Url::parse(o).ok()) else {
+        return true;
+    };
+    !std::iter::once(state.public_url.as_str())
+        .chain(state.console_url.as_deref())
+        .filter_map(|ours| url::Url::parse(ours).ok())
+        .any(|ours| ours.origin() == origin.origin())
 }
 
 /// Resolve a personal API key hash to its owning, enabled user. Returns

@@ -11,6 +11,10 @@ use sha2::{Digest, Sha256};
 
 pub const COOKIE_NAME: &str = "towonel_session";
 
+/// Over HTTPS. Browsers refuse the prefix with a `Domain`, so a sibling
+/// subdomain (which may be a tenant's site) can't plant a session.
+pub const SECURE_COOKIE_NAME: &str = "__Host-towonel_session";
+
 const ID_BYTES: usize = 16;
 const SECRET_BYTES: usize = 32;
 
@@ -58,27 +62,34 @@ pub fn parse(cookie_value: &str) -> Option<(String, [u8; 32])> {
 
 #[must_use]
 pub fn set_cookie_header(value: &str, max_age_secs: u64, secure: bool) -> String {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!(
-        "{COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_attr}"
-    )
+    let (name, secure_attr) = name_and_attr(secure);
+    format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_attr}")
 }
 
 #[must_use]
 pub fn clear_cookie_header(secure: bool) -> String {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!("{COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_attr}")
+    let (name, secure_attr) = name_and_attr(secure);
+    format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_attr}")
+}
+
+const fn name_and_attr(secure: bool) -> (&'static str, &'static str) {
+    if secure {
+        (SECURE_COOKIE_NAME, "; Secure")
+    } else {
+        (COOKIE_NAME, "")
+    }
 }
 
 #[must_use]
-pub fn extract_from_cookie_header(header: &str) -> Option<&str> {
-    for pair in header.split(';') {
-        let pair = pair.trim();
-        if let Some(value) = pair.strip_prefix(concat!("towonel_session", "=")) {
-            return Some(value);
-        }
-    }
-    None
+pub fn extract_from_cookie_header(header: &str, secure: bool) -> Option<&str> {
+    find_cookie(header, name_and_attr(secure).0)
+}
+
+#[must_use]
+pub fn find_cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    header
+        .split(';')
+        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 #[cfg(test)]
@@ -104,11 +115,21 @@ mod tests {
     #[test]
     fn extract_finds_cookie_among_others() {
         let header = "_ga=GA1.1.x; towonel_session=abc.def; foo=bar";
-        assert_eq!(extract_from_cookie_header(header), Some("abc.def"));
+        assert_eq!(extract_from_cookie_header(header, false), Some("abc.def"));
+    }
+
+    #[test]
+    fn https_ignores_a_cookie_a_sibling_subdomain_could_plant() {
+        let header = "towonel_session=evil.x; __Host-towonel_session=abc.def";
+        assert_eq!(extract_from_cookie_header(header, true), Some("abc.def"));
+        assert_eq!(
+            extract_from_cookie_header("towonel_session=evil.x", true),
+            None
+        );
     }
 
     #[test]
     fn extract_returns_none_when_absent() {
-        assert!(extract_from_cookie_header("_ga=GA1.1.x; foo=bar").is_none());
+        assert!(extract_from_cookie_header("_ga=GA1.1.x; foo=bar", false).is_none());
     }
 }

@@ -1,5 +1,8 @@
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    TransactionTrait,
+};
 use towonel_common::identity::{PqPublicKey, TenantId};
 use towonel_common::invite::INVITE_ID_LEN;
 
@@ -128,38 +131,6 @@ impl Db {
         Ok(result.rows_affected == 1)
     }
 
-    /// Return the first hostname in `candidates_lower` that is already
-    /// claimed by a non-revoked invite, or `None`. Must be called under the
-    /// `AppState` invite lock so two concurrent create-invite calls can't
-    /// both see "no conflict" and both insert.
-    pub async fn any_active_invite_claims(
-        &self,
-        candidates_lower: &[String],
-    ) -> anyhow::Result<Option<String>> {
-        if candidates_lower.is_empty() {
-            return Ok(None);
-        }
-
-        let rows = invites::Entity::find()
-            .filter(invites::Column::Status.ne(InviteStatus::Revoked.as_str()))
-            .all(&self.conn)
-            .await?;
-
-        let candidates_set: std::collections::HashSet<&str> =
-            candidates_lower.iter().map(String::as_str).collect();
-
-        for row in rows {
-            let hostnames = row.hostnames_vec();
-            for hostname in hostnames {
-                if candidates_set.contains(hostname.to_lowercase().as_str()) {
-                    return Ok(Some(hostname.to_lowercase()));
-                }
-            }
-        }
-
-        Ok(None)
-    }
-
     pub async fn add_invite_hostnames(
         &self,
         invite_id: &[u8; INVITE_ID_LEN],
@@ -241,9 +212,10 @@ impl Db {
         tenant_id: &TenantId,
         removed_at_ms: u64,
     ) -> anyhow::Result<()> {
+        let txn = self.conn.begin().await?;
         invites::Entity::delete_many()
             .filter(invites::Column::TenantId.eq(tenant_id_bytes(tenant_id)))
-            .exec(&self.conn)
+            .exec(&txn)
             .await?;
 
         let model = tenant_removals::ActiveModel {
@@ -256,8 +228,9 @@ impl Db {
                     .update_column(tenant_removals::Column::RemovedAtMs)
                     .to_owned(),
             )
-            .exec(&self.conn)
+            .exec(&txn)
             .await?;
+        txn.commit().await?;
         Ok(())
     }
 
@@ -493,20 +466,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn any_active_invite_claims_treats_claimed_as_active() {
-        let db = temp_db().await;
-        let i = input(40, "t", &["active.example.eu"]);
-        let id = insert(&db, &i).await;
-        db.mark_invite_claimed(&id).await.unwrap();
-
-        let got = db
-            .any_active_invite_claims(&["active.example.eu".to_string()])
-            .await
-            .unwrap();
-        assert_eq!(got.as_deref(), Some("active.example.eu"));
-    }
-
-    #[tokio::test]
     async fn revoke_flips_status_and_is_not_idempotent() {
         let db = temp_db().await;
         let i = input(8, "t", &["h.example.eu"]);
@@ -516,39 +475,6 @@ mod tests {
         let row = db.get_invite(&id).await.unwrap().unwrap();
         assert_eq!(row.status, InviteStatus::Revoked);
         assert!(!db.revoke_invite(&id).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn any_active_invite_claims_matches_case_insensitively() {
-        let db = temp_db().await;
-        let i = input(20, "alice", &["App.Alice.Example.EU"]);
-        insert(&db, &i).await;
-
-        let got = db
-            .any_active_invite_claims(&["app.alice.example.eu".to_string()])
-            .await
-            .unwrap();
-        assert_eq!(got.as_deref(), Some("app.alice.example.eu"));
-
-        let got = db
-            .any_active_invite_claims(&["other.example.eu".to_string()])
-            .await
-            .unwrap();
-        assert!(got.is_none());
-    }
-
-    #[tokio::test]
-    async fn any_active_invite_claims_ignores_revoked() {
-        let db = temp_db().await;
-        let i = input(21, "t", &["revoked.example.eu"]);
-        let id = insert(&db, &i).await;
-        db.revoke_invite(&id).await.unwrap();
-
-        let got = db
-            .any_active_invite_claims(&["revoked.example.eu".to_string()])
-            .await
-            .unwrap();
-        assert!(got.is_none());
     }
 
     #[tokio::test]

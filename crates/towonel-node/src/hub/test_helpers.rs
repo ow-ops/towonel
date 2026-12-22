@@ -184,6 +184,7 @@ impl TestHub {
             is_leader: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             route_tx,
             policy,
+            static_policy: OwnershipPolicy::new(),
             identity: super::HubIdentity {
                 node_id: fake_endpoint_id(),
                 edge_addresses: vec!["127.0.0.1:4443".to_string()],
@@ -208,6 +209,7 @@ impl TestHub {
             kek: Arc::clone(&kek),
             refresh_limiter: new_refresh_limiter(),
             login_limiter: new_login_limiter(),
+            account_mail_limiter: new_login_limiter(),
             ip_login_limiter: new_login_limiter(),
             login_sentinel_hash: super::api::compute_login_sentinel_hash()
                 .await

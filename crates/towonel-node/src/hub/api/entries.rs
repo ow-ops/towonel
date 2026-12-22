@@ -15,10 +15,14 @@ use super::super::metrics::reject_reason;
 use super::{
     AppState, MAX_CLOCK_SKEW_MS, PROTOCOL_VERSION, Pagination, apply_port_index_delta,
     cbor_response, constant_time_eq, error_response, hostname_not_owned, internal_error,
-    invalid_request, invalid_signature, json_ok, json_ok_paged, paginate,
-    remove_tenant_from_port_index, sequence_conflict, tenant_not_allowed, trigger_route_rebuild,
-    unauthorized, unsupported_op, unsupported_version,
+    invalid_request, invalid_signature, json_ok, json_ok_paged, paginate, sequence_conflict,
+    tenant_not_allowed, trigger_route_rebuild, unauthorized, unsupported_op, unsupported_version,
+    withdraw_tenant, within_rate_limit,
 };
+
+/// Every accepted entry is stored and replayed for good. Well above a fleet of
+/// agents publishing all their services at once.
+const MAX_ENTRIES_PER_MIN: u32 = 600;
 
 #[derive(Serialize)]
 struct PostEntryResponse {
@@ -43,6 +47,13 @@ struct Reasons {
 }
 
 impl ServiceKind {
+    const fn protocol(self) -> PortProtocol {
+        match self {
+            Self::Tcp => PortProtocol::Tcp,
+            Self::Udp => PortProtocol::Udp,
+        }
+    }
+
     const fn reasons(self) -> Reasons {
         match self {
             Self::Tcp => Reasons {
@@ -89,9 +100,12 @@ fn allow_privileged_ports() -> bool {
     })
 }
 
-fn validate_listen_port(port: u16, reserved: bool) -> Result<(), &'static str> {
+fn validate_listen_port(kind: ServiceKind, port: u16, reserved: bool) -> Result<(), &'static str> {
     if port == 0 {
         return Err("must not be 0");
+    }
+    if super::ports::is_infrastructure_port(kind.protocol(), port) {
+        return Err("is reserved by the hub/edge");
     }
     if port < super::ports::MIN_RESERVABLE_PORT && !reserved && !allow_privileged_ports() {
         return Err(
@@ -169,13 +183,9 @@ async fn tenant_owns_span(
     port_end: u16,
     tenant_id: &TenantId,
 ) -> Result<bool, Response> {
-    let protocol = match kind {
-        ServiceKind::Tcp => PortProtocol::Tcp,
-        ServiceKind::Udp => PortProtocol::Udp,
-    };
     state
         .db
-        .tenant_owns_port_span(tenant_id, port_start, port_end, protocol)
+        .tenant_owns_port_span(tenant_id, port_start, port_end, kind.protocol())
         .await
         .map_err(|e| {
             warn!(error = %e, "tenant_owns_port_span query failed");
@@ -261,7 +271,7 @@ async fn validate_service_op(
         let reserved =
             privileged_span_reserved(state, kind, listen_port, listen_port, &payload.tenant_id)
                 .await?;
-        if let Err(e) = validate_listen_port(listen_port, reserved) {
+        if let Err(e) = validate_listen_port(kind, listen_port, reserved) {
             state.metrics.record_reject(r.invalid_port);
             return Err(invalid_request(format!(
                 "invalid {} listen_port {listen_port}: {e}",
@@ -336,10 +346,14 @@ fn validate_udp_range(
     port_end: u16,
     reserved: bool,
 ) -> Option<Response> {
-    let msg = if let Err(e) = validate_listen_port(port_start, reserved) {
+    let msg = if let Err(e) = validate_listen_port(ServiceKind::Udp, port_start, reserved) {
         format!("invalid udp port_start {port_start}: {e}")
     } else if port_end < port_start {
         format!("udp port_end {port_end} must be >= port_start {port_start}")
+    } else if let Some(p) = (port_start..=port_end)
+        .find(|p| super::ports::is_infrastructure_port(PortProtocol::Udp, *p))
+    {
+        format!("udp range {port_start}-{port_end} covers port {p}, reserved by the hub/edge")
     } else {
         let count = u32::from(port_end - port_start) + 1;
         if count <= u32::from(state.max_udp_port_range) {
@@ -359,7 +373,7 @@ fn validate_udp_range(
 /// Cross-tenant port-uniqueness check against the cached index. Kept separate
 /// from [`validate_service_op`] so only this — plus the entry insert and the
 /// index update — runs under the per-protocol port lock.
-fn check_port_conflict(state: &AppState, payload: &ConfigPayload) -> Option<Response> {
+async fn check_port_conflict(state: &AppState, payload: &ConfigPayload) -> Option<Response> {
     let (kind, service, port_start, port_end) = match &payload.op {
         ConfigOp::UpsertTcpService {
             service,
@@ -389,6 +403,24 @@ fn check_port_conflict(state: &AppState, payload: &ConfigPayload) -> Option<Resp
         _ => return None,
     };
     let r = kind.reasons();
+    match state
+        .db
+        .span_reserved_by_other(&payload.tenant_id, port_start, port_end, kind.protocol())
+        .await
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            state.metrics.record_reject(r.port_claimed);
+            return Some(invalid_request(format!(
+                "{} listen_port {port_start} is reserved by another tenant",
+                r.label
+            )));
+        }
+        Err(e) => {
+            warn!(error = %e, "span_reserved_by_other query failed");
+            return Some(internal_error());
+        }
+    }
     match find_port_conflict(
         &state.port_index.load(),
         kind,
@@ -400,8 +432,9 @@ fn check_port_conflict(state: &AppState, payload: &ConfigPayload) -> Option<Resp
         None => None,
         Some(PortConflict::OtherTenant { port, tenant }) => {
             state.metrics.record_reject(r.port_claimed);
+            tracing::debug!(port, %tenant, "listen_port claimed by another tenant");
             Some(invalid_request(format!(
-                "{} listen_port {port} is already claimed by tenant {tenant}",
+                "{} listen_port {port} is already claimed by another tenant",
                 r.label
             )))
         }
@@ -469,6 +502,15 @@ pub(super) async fn post_entry(State(state): State<Arc<AppState>>, body: Bytes) 
             return invalid_signature(e.to_string());
         }
     };
+
+    // After the signature, so nobody can spend another tenant's budget.
+    if !within_rate_limit(&state, *payload.tenant_id.as_bytes(), MAX_ENTRIES_PER_MIN).await {
+        return error_response(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("more than {MAX_ENTRIES_PER_MIN} entries per minute for this tenant"),
+        );
+    }
 
     // No redundant version re-check here: `entry.verify` above already rejected
     // any unsupported version (both enforce CONFIG_PAYLOAD_VERSION).
@@ -546,7 +588,7 @@ pub(super) async fn post_entry(State(state): State<Arc<AppState>>, body: Bytes) 
         }
         _ => None,
     };
-    if let Some(resp) = check_port_conflict(&state, &payload) {
+    if let Some(resp) = check_port_conflict(&state, &payload).await {
         return resp;
     }
 
@@ -800,11 +842,7 @@ pub(super) async fn delete_tenant(
         return internal_error();
     }
 
-    state.policy_update(|p| p.remove(&tenant_id));
-
-    remove_tenant_from_port_index(&state, &tenant_id);
-    super::mesh::notify_mesh_change(&state, tenant_id);
-    trigger_route_rebuild(&state);
+    withdraw_tenant(&state, tenant_id);
 
     json_ok(serde_json::json!({
         "status": "removed",

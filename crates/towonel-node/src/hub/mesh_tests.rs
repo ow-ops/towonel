@@ -8,6 +8,7 @@ use sea_orm::{ConnectionTrait, Statement};
 use serde_json::{Value, json};
 use towonel_common::auth::sign_auth_header;
 use towonel_common::identity::{PQ_SIGNATURE_LEN, PqPublicKey, TenantKeypair};
+use towonel_common::invite::InviteToken;
 use towonel_common::mesh::{MeshCred, verify_mesh_cred};
 use towonel_common::time::now_ms;
 
@@ -806,6 +807,49 @@ async fn netmap_stream_ends_when_device_is_revoked() {
         .unwrap();
     assert_eq!(stream.next().await.unwrap().0, "revoked");
     assert!(stream.next().await.is_none());
+}
+
+/// `revoked` would stop the devices for good.
+#[tokio::test]
+async fn devices_lose_their_peers_while_their_owner_is_disabled() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+    let cookie = signup_and_login_user(&hub, &client, "bob@example.test", "hunter22!").await;
+    let resp = client
+        .post(hub.url("/v1/invites"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({"hostnames": ["bob.test"]}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    let token = InviteToken::decode(body["token"].as_str().unwrap()).unwrap();
+    let tenant = tenant_from_token(&token);
+    let key = mint_key(&hub, &client, &tenant, json!({"reusable": true})).await;
+    let (first, second) = (Device::new(1), Device::new(2));
+    enroll(&hub, &client, &first, &key, "first").await;
+    enroll(&hub, &client, &second, &key, "second").await;
+    let mut stream = EventStream::open(&hub, &client, &first).await;
+    assert_eq!(stream.next().await.unwrap().0, "netmap");
+
+    let id = user_id_by_email(&hub, "bob@example.test").await;
+    for (action, peers) in [("disable", 0), ("enable", 1)] {
+        let url = hub.url(&format!("/v1/users/{id}/{action}"));
+        let (status, _) = post_json(&client, &url, json!({}), Some(OPERATOR_KEY)).await;
+        assert_eq!(status, 200);
+        let (event, map) = stream.next().await.unwrap();
+        assert_eq!(event, "netmap", "{action}");
+        assert_eq!(map["peers"].as_array().unwrap().len(), peers, "{action}");
+    }
+
+    let url = hub.url(&format!("/v1/tenants/{}", tenant.id()));
+    client
+        .delete(url)
+        .bearer_auth(OPERATOR_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.next().await.unwrap().0, "revoked");
 }
 
 #[tokio::test]

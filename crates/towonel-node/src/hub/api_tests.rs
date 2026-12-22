@@ -1655,7 +1655,7 @@ async fn bootstrap_after_revoke_returns_unauthorized_no_oracle() {
     assert_eq!(body["error"]["code"], "unauthorized");
 }
 
-async fn submit_entry(
+pub(super) async fn submit_entry(
     client: &reqwest::Client,
     hub: &TestHub,
     tenant: &TenantKeypair,
@@ -2205,8 +2205,8 @@ async fn upsert_tcp_service_privileged_port_rejected_by_default() {
         &tenant,
         1,
         ConfigOp::UpsertTcpService {
-            service: "http".into(),
-            listen_port: 80,
+            service: "ssh".into(),
+            listen_port: 22,
         },
     )
     .await;
@@ -2476,7 +2476,7 @@ async fn operator_cannot_reserve_edge_or_hub_ports() {
     let tenant = tenant_from_token(&token);
     let url = hub.url(&format!("/v1/tenants/{}/ports", tenant.id()));
 
-    for port in [0, 80, 443, 4443, 8443, 51820] {
+    for port in [0, 80, 443, 4443, 8443] {
         let (status, body) = post_json(
             &client,
             &url,
@@ -2490,7 +2490,7 @@ async fn operator_cannot_reserve_edge_or_hub_ports() {
     let (status, body) = post_json(
         &client,
         &url,
-        json!({"protocol": "udp", "port_start": 400, "port_end": 500}),
+        json!({"protocol": "udp", "preferred": 51820}),
         Some(OPERATOR_KEY),
     )
     .await;
@@ -3247,7 +3247,7 @@ async fn password_reset_does_not_enumerate_and_invalidates_sessions() {
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .find(|s| s.starts_with("towonel_session="))
+        .find(|s| s.starts_with("__Host-towonel_session="))
         .expect("session cookie")
         .split(';')
         .next()
@@ -3398,7 +3398,7 @@ pub(super) async fn signup_and_login_user(
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .find(|s| s.starts_with("towonel_session="))
+        .find(|s| s.starts_with("__Host-towonel_session="))
         .expect("session cookie")
         .split(';')
         .next()
@@ -4666,7 +4666,7 @@ async fn concurrent_reserves_respect_quota() {
     assert_eq!(count, 3, "DB count must match the quota — no slip-through");
 }
 
-async fn current_totp(state: &super::api::AppState, user_id: &str) -> String {
+pub(super) async fn current_totp(state: &super::api::AppState, user_id: &str) -> String {
     let row = state.db.find_user_totp(user_id).await.unwrap().unwrap();
     let secret = super::auth::totp::unseal(&row.secret_encrypted, &state.kek).unwrap();
     let now = std::time::SystemTime::now()
@@ -4676,7 +4676,11 @@ async fn current_totp(state: &super::api::AppState, user_id: &str) -> String {
     super::auth::totp::generate_at(&secret, now)
 }
 
-async fn enroll_2fa(hub: &TestHub, client: &reqwest::Client, cookie: &str) -> Vec<String> {
+pub(super) async fn enroll_2fa(
+    hub: &TestHub,
+    client: &reqwest::Client,
+    cookie: &str,
+) -> Vec<String> {
     let setup: Value = client
         .post(hub.url("/v1/auth/2fa/setup"))
         .header(reqwest::header::COOKIE, cookie)
@@ -4758,7 +4762,7 @@ async fn login_without_twofa_returns_session_directly() {
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|s| s.starts_with("towonel_session="));
+        .any(|s| s.starts_with("__Host-towonel_session="));
     assert!(has_session, "session cookie must be set when no 2FA");
 }
 
@@ -4781,7 +4785,7 @@ async fn login_with_twofa_returns_challenge_not_session() {
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|s| s.starts_with("towonel_session="));
+        .any(|s| s.starts_with("__Host-towonel_session="));
     assert!(
         !has_session,
         "session cookie must NOT be set when 2FA required"
@@ -4833,7 +4837,7 @@ async fn twofa_verify_with_correct_code_issues_session() {
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .find(|s| s.starts_with("towonel_session="));
+        .find(|s| s.starts_with("__Host-towonel_session="));
     assert!(session.is_some(), "2FA verify must set session cookie");
 }
 

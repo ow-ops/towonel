@@ -237,8 +237,7 @@ pub(super) async fn post_login(
     let email_key = db::users::normalize_email(&body.email);
     let ip_key = client_ip_key(&state.trusted_proxies, &peer, &headers);
 
-    // IP-keyed lockout is what actually blocks. Per-email is also counted
-    // (audit/observability) but never blocks alone, so a third party can't
+    // Only the IP is ever locked out, never the account: a third party can't
     // freeze a known account by sending wrong passwords from anywhere.
     if let Some(counter) = state.ip_login_limiter.get(&ip_key).await
         && counter.load(std::sync::atomic::Ordering::Relaxed) >= LOGIN_MAX_FAILURES
@@ -303,16 +302,13 @@ pub(super) async fn post_login(
             "verify your email — check your inbox or request a new link",
         );
     }
-    // IP counter only cleared once a session is actually issued; otherwise
-    // a stolen-password attacker could refresh it on every challenge.
-    state.login_limiter.invalidate(&email_key).await;
+    forgive_login_failures(&state, &email_key, &ip_key).await;
 
     let methods = match enrolled_second_factors(&state, &user.id).await {
         Ok(m) => m,
         Err(resp) => return resp,
     };
     if methods.is_empty() {
-        state.ip_login_limiter.invalidate(&ip_key).await;
         issue_session_response(&state, &user.id, &user.email, &user.role).await
     } else {
         issue_login_challenge_response(&state, &user.id, &methods).await
@@ -450,9 +446,9 @@ pub(super) async fn post_twofa_verify(
         }
     };
 
-    let ok = super::twofa::verify_code_or_backup(&state, &user, &totp_row, body.code.trim()).await;
-    if !ok {
-        record_login_failure(&state, "<twofa>", &ip_key).await;
+    if let Err(resp) =
+        super::twofa::check_second_factor(&state, &user, &totp_row, &body.code, &ip_key).await
+    {
         let attempts = state
             .twofa_attempt_limiter
             .get_with(row.id.clone(), async {
@@ -466,7 +462,7 @@ pub(super) async fn post_twofa_verify(
         {
             warn!(error = %e, "consume_login_challenge after max attempts failed");
         }
-        return unauthorized("invalid code");
+        return resp;
     }
     match state.db.consume_login_challenge(&row.id, now).await {
         Ok(true) => {}
@@ -477,7 +473,6 @@ pub(super) async fn post_twofa_verify(
         }
     }
     state.twofa_attempt_limiter.invalidate(&row.id).await;
-    state.ip_login_limiter.invalidate(&ip_key).await;
     issue_session_response(&state, &user.id, &user.email, &user.role).await
 }
 
@@ -513,7 +508,89 @@ pub(super) async fn reauth_rate_limited(state: &Arc<AppState>, ip_key: &str) -> 
     None
 }
 
-/// Resolve the client IP used for the lockout counter.
+/// How recent a sign-in must be to stand in for a password on
+/// security-sensitive changes.
+const RECENT_SIGN_IN_MS: i64 = 15 * 60 * 1000;
+
+/// Confirm the caller is the account's owner, not just a holder of its
+/// session, before a change that would outlive that session. Accounts without
+/// a password (OIDC, LDAP) prove it with a recent sign-in.
+pub(super) async fn reauthenticate(
+    state: &Arc<AppState>,
+    user: &db::users::UserRow,
+    password: &str,
+    headers: &axum::http::HeaderMap,
+    ip_key: &str,
+) -> Result<(), Response> {
+    if let Some(resp) = reauth_rate_limited(state, ip_key).await {
+        return Err(resp);
+    }
+    if user.password_hash.is_empty() {
+        return require_recent_sign_in(state, user, headers).await;
+    }
+    if !matches!(
+        password::verify(password, &user.password_hash).await,
+        Ok(true)
+    ) {
+        record_login_failure(state, &user.email, ip_key).await;
+        return Err(unauthorized("invalid credentials"));
+    }
+    forgive_login_failures(state, &user.email, ip_key).await;
+    Ok(())
+}
+
+/// The session must be `user`'s own: the caller may have authenticated with an
+/// API key and sent someone else's cookie along.
+pub(super) async fn require_recent_sign_in(
+    state: &Arc<AppState>,
+    user: &db::users::UserRow,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), Response> {
+    let session = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| session::extract_from_cookie_header(v, state.use_secure_cookies))
+        .and_then(session::parse);
+    if let Some((id, token_hash)) = session {
+        let now = now_ms_i64();
+        match state.db.find_active_session(&id, &token_hash, now).await {
+            Ok(Some(s))
+                if s.user_id == user.id
+                    && now.saturating_sub(s.created_at_ms) <= RECENT_SIGN_IN_MS =>
+            {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, "find_active_session failed (recent sign-in)");
+                return Err(internal_error());
+            }
+        }
+    }
+    Err(error_response(
+        StatusCode::FORBIDDEN,
+        "recent_sign_in_required",
+        "sign out and back in, then retry within 15 minutes",
+    ))
+}
+
+/// The client as a rate-limit and lockout key. IPv6 is keyed by /64, the
+/// smallest block a client is assigned: it can pick any address in it.
+pub(super) fn client_ip_key(
+    trusted_proxies: &[ipnet::IpNet],
+    peer: &SocketAddr,
+    headers: &axum::http::HeaderMap,
+) -> String {
+    match client_ip(trusted_proxies, peer, headers) {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => {
+            let prefix = std::net::Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64));
+            format!("{prefix}/64")
+        }
+    }
+}
+
+/// Resolve the client IP.
 ///
 /// `X-Forwarded-For` is honored only when the immediate TCP peer is inside an
 /// operator-configured trusted-proxy range (`TOWONEL_HUB_TRUSTED_PROXIES`).
@@ -521,15 +598,15 @@ pub(super) async fn reauth_rate_limited(state: &Arc<AppState>, ip_key: &str) -> 
 /// from any range — including private/loopback — cannot spoof the lockout key.
 /// Entries are read right to left past trusted hops (e.g. console behind
 /// envoy); the first untrusted one is the client.
-pub(super) fn client_ip_key(
+pub(super) fn client_ip(
     trusted_proxies: &[ipnet::IpNet],
     peer: &SocketAddr,
     headers: &axum::http::HeaderMap,
-) -> String {
+) -> std::net::IpAddr {
     let is_trusted = |ip: &std::net::IpAddr| trusted_proxies.iter().any(|net| net.contains(ip));
     let mut client = peer.ip().to_canonical();
     if !is_trusted(&client) {
-        return client.to_string();
+        return client;
     }
     // All lines, so a client-sent one can't shadow the proxy's.
     let lines: Vec<&str> = headers
@@ -546,17 +623,18 @@ pub(super) fn client_ip_key(
             break;
         }
     }
-    client.to_string()
+    client
 }
 
-pub(super) async fn record_login_failure(state: &Arc<AppState>, email_key: &str, ip_key: &str) {
-    let email_counter = state
+/// Count a failure against `ip_key`, remembering that `account` caused it.
+pub(super) async fn record_login_failure(state: &Arc<AppState>, account: &str, ip_key: &str) {
+    let account_counter = state
         .login_limiter
-        .get_with(email_key.to_string(), async {
+        .get_with(account_on_ip(account, ip_key), async {
             Arc::new(std::sync::atomic::AtomicU32::new(0))
         })
         .await;
-    email_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    account_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ip_counter = state
         .ip_login_limiter
         .get_with(ip_key.to_string(), async {
@@ -564,6 +642,28 @@ pub(super) async fn record_login_failure(state: &Arc<AppState>, email_key: &str,
         })
         .await;
     ip_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `account` proved itself: take back the failures it caused from `ip_key`.
+/// Those of other accounts stay, so signing in to one's own account doesn't
+/// buy more guesses at someone else's.
+pub(super) async fn forgive_login_failures(state: &Arc<AppState>, account: &str, ip_key: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(own) = state
+        .login_limiter
+        .remove(&account_on_ip(account, ip_key))
+        .await
+    else {
+        return;
+    };
+    if let Some(total) = state.ip_login_limiter.get(ip_key).await {
+        let own = own.load(Relaxed);
+        _ = total.try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(own)));
+    }
+}
+
+fn account_on_ip(account: &str, ip_key: &str) -> String {
+    format!("{ip_key} {account}")
 }
 
 #[utoipa::path(
@@ -578,7 +678,8 @@ pub(super) async fn post_logout(
     headers: axum::http::HeaderMap,
 ) -> Response {
     if let Some(cookie_header) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
-        && let Some(cookie_value) = session::extract_from_cookie_header(cookie_header)
+        && let Some(cookie_value) =
+            session::extract_from_cookie_header(cookie_header, state.use_secure_cookies)
         && let Some((session_id, _)) = session::parse(cookie_value)
         && let Err(e) = state.db.delete_session(&session_id).await
     {
@@ -815,6 +916,6 @@ mod tests {
     fn ip_key_handles_ipv6_trusted_range() {
         let t = trusted(&["::1/128"]);
         let h = headers_with_xff("2001:db8::1");
-        assert_eq!(client_ip_key(&t, &peer("[::1]"), &h), "2001:db8::1");
+        assert_eq!(client_ip_key(&t, &peer("[::1]"), &h), "2001:db8::/64");
     }
 }

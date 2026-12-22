@@ -1,6 +1,6 @@
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, Statement,
+    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
+    QueryFilter, QueryOrder, Statement,
 };
 use towonel_common::identity::TenantId;
 
@@ -153,23 +153,50 @@ impl Db {
         Ok(hit.is_some())
     }
 
-    /// Reservations on `(ip, protocol)` overlapping `[start, end]`, any tenant.
+    /// Whether another tenant's reservation overlaps `[start, end]`. False when
+    /// `tenant_id` has its own covering the span: the two are on different IPs.
+    pub async fn span_reserved_by_other(
+        &self,
+        tenant_id: &TenantId,
+        start: u16,
+        end: u16,
+        protocol: PortProtocol,
+    ) -> anyhow::Result<bool> {
+        let hit = port_reservations::Entity::find()
+            .filter(port_reservations::Column::TenantId.ne(tenant_id_bytes(tenant_id)))
+            .filter(port_reservations::Column::Port.lte(i32::from(end)))
+            .filter(port_reservations::Column::PortEnd.gte(i32::from(start)))
+            .filter(port_reservations::Column::Protocol.eq(protocol.as_str()))
+            .one(&self.conn)
+            .await?;
+        Ok(hit.is_some()
+            && !self
+                .tenant_owns_port_span(tenant_id, start, end, protocol)
+                .await?)
+    }
+
+    /// Reservations overlapping `[start, end]` that rule out one by `tenant_id`
+    /// on `ip_address`: its own there, and any other tenant's.
     pub async fn find_overlapping_reservations(
         &self,
+        tenant_id: &TenantId,
         ip_address: Option<&str>,
         protocol: PortProtocol,
         start: u16,
         end: u16,
     ) -> anyhow::Result<Vec<PortReservationRow>> {
-        let mut query = port_reservations::Entity::find()
+        let same_ip = ip_address.map_or_else(
+            || port_reservations::Column::IpAddress.is_null(),
+            |ip| port_reservations::Column::IpAddress.eq(ip),
+        );
+        let other_tenant = port_reservations::Column::TenantId.ne(tenant_id_bytes(tenant_id));
+        let rows = port_reservations::Entity::find()
             .filter(port_reservations::Column::Protocol.eq(protocol.as_str()))
             .filter(port_reservations::Column::Port.lte(i32::from(end)))
-            .filter(port_reservations::Column::PortEnd.gte(i32::from(start)));
-        query = match ip_address {
-            Some(ip) => query.filter(port_reservations::Column::IpAddress.eq(ip)),
-            None => query.filter(port_reservations::Column::IpAddress.is_null()),
-        };
-        let rows = query.all(&self.conn).await?;
+            .filter(port_reservations::Column::PortEnd.gte(i32::from(start)))
+            .filter(Condition::any().add(other_tenant).add(same_ip))
+            .all(&self.conn)
+            .await?;
         rows.into_iter().map(model_to_row).collect()
     }
 
@@ -302,8 +329,9 @@ mod tests {
     #[tokio::test]
     async fn overlap_lookup_catches_partial_and_covering_claims() {
         let db = temp_db().await;
+        let t = tenant();
         db.insert_port_reservation(&NewPortReservation {
-            tenant_id: tenant(),
+            tenant_id: t,
             ip_address: None,
             port: 49160,
             port_end: 49200,
@@ -315,7 +343,7 @@ mod tests {
         .unwrap();
 
         let overlaps = async |start: u16, end: u16, protocol: PortProtocol| {
-            !db.find_overlapping_reservations(None, protocol, start, end)
+            !db.find_overlapping_reservations(&t, None, protocol, start, end)
                 .await
                 .unwrap()
                 .is_empty()
@@ -331,12 +359,22 @@ mod tests {
             !overlaps(49180, 49180, PortProtocol::Tcp).await,
             "other protocol"
         );
+        let on_ip = async |tenant: TenantId| {
+            !db.find_overlapping_reservations(
+                &tenant,
+                Some("203.0.113.1"),
+                PortProtocol::Udp,
+                49180,
+                49180,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        };
+        assert!(!on_ip(t).await, "a tenant may hold its port on several IPs");
         assert!(
-            db.find_overlapping_reservations(Some("203.0.113.1"), PortProtocol::Udp, 49180, 49180)
-                .await
-                .unwrap()
-                .is_empty(),
-            "a per-IP claim does not collide with the shared pool"
+            on_ip(tenant()).await,
+            "a port has one tenant whatever the IP"
         );
     }
 

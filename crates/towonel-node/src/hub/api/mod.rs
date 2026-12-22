@@ -21,6 +21,7 @@ mod verify;
 pub use ldap::LdapRuntime;
 pub use oidc::{OidcRuntimes, build_runtimes as build_oidc_runtimes};
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +42,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::MakeRequestUuid;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use towonel_common::config_entry::ConfigPayload;
+use towonel_common::identity::TenantId;
 use towonel_common::invite::{INVITE_ID_LEN, InviteHashKey};
 use towonel_common::kek::HubKek;
 use towonel_common::ownership::OwnershipPolicy;
@@ -102,7 +104,19 @@ pub fn new_refresh_limiter() -> RefreshLimiter {
         .build()
 }
 
-/// Counter per lowercased login email; cache TTL is the lockout window.
+/// Count a request against `key` (a tenant, agent or device id); `false` once
+/// it made more than `max` in the last minute.
+pub async fn within_rate_limit(state: &AppState, key: [u8; 32], max: u32) -> bool {
+    let counter = state
+        .refresh_limiter
+        .get_with(key, async {
+            Arc::new(std::sync::atomic::AtomicU32::new(0))
+        })
+        .await;
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < max
+}
+
+/// Failure counter; cache TTL is the lockout window.
 pub type LoginLimiter = moka::future::Cache<String, Arc<std::sync::atomic::AtomicU32>>;
 
 pub const LOGIN_MAX_FAILURES: u32 = 10;
@@ -114,6 +128,9 @@ pub const LOGIN_LOCKOUT_WINDOW_SECS: u64 = 15 * 60;
 pub type TwoFaAttemptLimiter = moka::future::Cache<String, Arc<std::sync::atomic::AtomicU32>>;
 
 pub const TWOFA_MAX_ATTEMPTS_PER_CHALLENGE: u32 = 5;
+
+/// Attempts per lockout window across all of a user's challenges and IPs.
+pub const TWOFA_MAX_ATTEMPTS_PER_USER: u32 = 20;
 
 #[must_use]
 pub fn new_twofa_attempt_limiter() -> TwoFaAttemptLimiter {
@@ -152,6 +169,21 @@ pub async fn compute_login_sentinel_hash() -> anyhow::Result<String> {
     super::auth::password::hash("\0towonel-login-sentinel\0").await
 }
 
+/// Account mails per address and [`LOGIN_LOCKOUT_WINDOW_SECS`].
+const ACCOUNT_MAILS_MAX: u32 = 3;
+
+/// Count an account mail requested for `email`, registered or not; `false` once
+/// it had enough of them.
+pub(super) async fn may_send_account_mail(state: &AppState, kind: &str, email: &str) -> bool {
+    let sent = state
+        .account_mail_limiter
+        .get_with(format!("{kind} {}", email.to_lowercase()), async {
+            Arc::default()
+        })
+        .await;
+    sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < ACCOUNT_MAILS_MAX
+}
+
 #[must_use]
 pub fn new_login_limiter() -> LoginLimiter {
     moka::future::Cache::builder()
@@ -176,6 +208,8 @@ pub struct AppState {
     /// `policy_update` call site must hold it, otherwise a concurrent
     /// create + delete will drop the newer tenant from the snapshot.
     pub policy: ArcSwap<OwnershipPolicy>,
+    /// The operator-configured part of `policy`, which a reload starts from.
+    pub static_policy: OwnershipPolicy,
     /// Identity information (`node_id`, edge info, version).
     pub identity: super::HubIdentity,
     /// Bearer token protecting operator-only endpoints.
@@ -214,11 +248,12 @@ pub struct AppState {
     /// At-rest KEK: seals signing keys and TOTP secrets.
     pub kek: Arc<HubKek>,
     pub refresh_limiter: RefreshLimiter,
-    /// Per-email counter for failed logins. Audit/observability only — the
-    /// IP-keyed counter below is what actually blocks. A per-email lockout
-    /// would let any third party pin a known account by sending wrong
-    /// passwords from anywhere.
+    /// Failed logins per account and client IP: what a successful login takes
+    /// back from `ip_login_limiter`, which is what blocks. A lockout per account
+    /// would let any third party pin a known one by sending wrong passwords.
     pub login_limiter: LoginLimiter,
+    /// Verification and reset mails requested per address.
+    pub account_mail_limiter: LoginLimiter,
     /// Per-client-IP counter for failed logins. Trips lockout when an IP
     /// crosses [`LOGIN_MAX_FAILURES`] in the window; legitimate users from
     /// other IPs are unaffected.
@@ -296,17 +331,24 @@ pub struct CachedConfig {
 /// Materialize the per-protocol `listen_port → (tenant, service)` map.
 /// Independent of agent liveness so a reconnecting agent's port reservation
 /// persists across blips.
-fn build_port_index(config: &ConfigState, policy: &OwnershipPolicy) -> PortIndex {
+///
+/// `suspended` tenants keep their ports for when their owner is enabled again.
+fn build_port_index(
+    config: &ConfigState,
+    policy: &OwnershipPolicy,
+    suspended: &HashSet<TenantId>,
+) -> PortIndex {
+    let holds = |tenant| policy.is_known_tenant(tenant) || suspended.contains(tenant);
     let mut idx = PortIndex::default();
     for (tenant, service, port) in config.tcp_services() {
-        if policy.pq_public_key(tenant).is_some() {
+        if holds(tenant) {
             idx.tcp
                 .entry(port)
                 .or_insert_with(|| (*tenant, service.to_string()));
         }
     }
     for (tenant, service, start, end) in config.udp_services() {
-        if policy.pq_public_key(tenant).is_some() {
+        if holds(tenant) {
             for port in start..=end {
                 idx.udp
                     .entry(port)
@@ -419,6 +461,26 @@ pub async fn sync_config(state: &AppState) -> anyhow::Result<()> {
     if version == cached.version {
         return Ok(());
     }
+    replay_config(state, &mut cached, version).await?;
+    drop(cached);
+    Ok(())
+}
+
+/// [`sync_config`] without the version check, after the policy was reloaded:
+/// the port index is built from both.
+pub async fn reload_config(state: &AppState) -> anyhow::Result<()> {
+    let mut cached = state.config.write().await;
+    let version = state.db.entry_log_version().await?;
+    replay_config(state, &mut cached, version).await?;
+    drop(cached);
+    Ok(())
+}
+
+async fn replay_config(
+    state: &AppState,
+    cached: &mut CachedConfig,
+    version: u64,
+) -> anyhow::Result<()> {
     let rows = state.db.get_all_payloads().await?;
     let mut config = ConfigState::default();
     for (tenant_id, payload_cbor) in &rows {
@@ -433,15 +495,25 @@ pub async fn sync_config(state: &AppState) -> anyhow::Result<()> {
     }
     // Under the policy lock, so a tenant deleted meanwhile is not put back.
     let policy_guard = state.invite_lock.lock().await;
-    state
-        .port_index
-        .store(Arc::new(build_port_index(&config, &state.policy.load())));
+    let mut suspended: HashSet<TenantId> = state
+        .db
+        .list_tenants_of_disabled_users()
+        .await?
+        .into_iter()
+        .collect();
+    for removed in state.db.list_tenant_removals().await? {
+        suspended.remove(&removed);
+    }
+    state.port_index.store(Arc::new(build_port_index(
+        &config,
+        &state.policy.load(),
+        &suspended,
+    )));
     drop(policy_guard);
     *cached = CachedConfig {
         state: config,
         version,
     };
-    drop(cached);
     Ok(())
 }
 
@@ -527,6 +599,21 @@ pub fn remove_tenant_from_port_index(
     });
 }
 
+/// Stop serving a removed `tenant` and free its ports. The caller holds
+/// [`AppState::invite_lock`].
+pub fn withdraw_tenant(state: &AppState, tenant: TenantId) {
+    remove_tenant_from_port_index(state, &tenant);
+    suspend_tenant(state, tenant);
+}
+
+/// Stop serving `tenant`, which keeps its ports. The caller holds
+/// [`AppState::invite_lock`].
+pub fn suspend_tenant(state: &AppState, tenant: TenantId) {
+    state.policy_update(|p| p.remove(&tenant));
+    mesh::notify_mesh_change(state, tenant);
+    trigger_route_rebuild(state);
+}
+
 /// Build the route table from policy + entries + live agents and broadcast.
 /// Driven by the coalescer in `hub::Hub::run`; everything else funnels through
 /// [`trigger_route_rebuild`]. The port index is maintained incrementally on
@@ -598,7 +685,8 @@ fn build_router(state: Arc<AppState>, rate_limit: bool) -> Router {
                 "http",
                 otel.kind = "server",
                 method = %req.method(),
-                uri = %req.uri(),
+                // No query: it carries verification tokens and OIDC codes.
+                uri = %req.uri().path(),
                 // Filled in by `record_request_metric` once the route is matched
                 // — the low-cardinality template, e.g. /v1/tenants/{id}/entries.
                 http.route = tracing::field::Empty,
@@ -736,6 +824,7 @@ fn rate_limited_routes(web_enabled: bool) -> Router<Arc<AppState>> {
                 "/v1/auth/verify",
                 post(verify::post_verify).get(verify::get_verify),
             )
+            .route("/v1/auth/verify/form", post(verify::post_verify_form))
             .route("/v1/auth/verify/resend", post(verify::post_resend))
             .route(
                 "/v1/auth/password/reset",
@@ -743,7 +832,11 @@ fn rate_limited_routes(web_enabled: bool) -> Router<Arc<AppState>> {
             )
             .route(
                 "/v1/auth/password/reset/confirm",
-                post(password_reset::post_confirm),
+                post(password_reset::post_confirm).get(password_reset::get_confirm),
+            )
+            .route(
+                "/v1/auth/password/reset/confirm/form",
+                post(password_reset::post_confirm_form),
             )
             .route("/v1/auth/2fa/setup", post(twofa::post_setup))
             .route("/v1/auth/2fa/confirm", post(twofa::post_confirm))
@@ -860,7 +953,7 @@ fn maybe_rate_limit(
         )]
         tower_governor::governor::GovernorConfigBuilder::default()
             .key_extractor(ProxyAwareIpKeyExtractor(trusted_proxies))
-            .per_second(u64::from(cfg.per_second))
+            .period(Duration::from_secs(1) / cfg.per_second)
             .burst_size(cfg.burst)
             .finish()
             .expect("tower_governor config is valid"),
@@ -1040,4 +1133,38 @@ pub(super) fn parse_invite_id(s: &str) -> Option<[u8; INVITE_ID_LEN]> {
 pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     a.ct_eq(b).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn the_rate_limit_is_requests_per_second() {
+        let hub = crate::hub::test_helpers::TestHub::start().await;
+        let cfg = crate::config::RateLimitConfig {
+            per_second: 20,
+            burst: 1,
+        };
+        let app = maybe_rate_limit(
+            Router::new().route("/", get(|| async { "ok" })),
+            true,
+            Arc::from([]),
+            cfg,
+        )
+        .with_state(Arc::clone(&hub.state));
+        let status =
+            async || {
+                let mut req = axum::http::Request::new(axum::body::Body::empty());
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    std::net::SocketAddr::from(([192, 0, 2, 1], 1)),
+                ));
+                app.clone().oneshot(req).await.unwrap().status()
+            };
+        assert_eq!(status().await, StatusCode::OK);
+        assert_eq!(status().await, StatusCode::TOO_MANY_REQUESTS);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(status().await, StatusCode::OK);
+    }
 }

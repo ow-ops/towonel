@@ -22,6 +22,7 @@ use crate::hub::db::admin_actions::NewAdminAction;
 use crate::hub::db::user_oauth_identities::NewOauthIdentity;
 use crate::hub::db::users::NewUser;
 
+use super::auth::require_recent_sign_in;
 use super::signup_invites::{now_ms_i64, random_code};
 use super::{AppState, json_ok, json_with_status};
 
@@ -427,11 +428,19 @@ pub(super) async fn link(
     State(state): State<Arc<AppState>>,
     Path(provider): Path<String>,
     Query(params): Query<LinkParams>,
+    headers: HeaderMap,
     principal: Principal,
 ) -> Response {
     let Principal::User(user) = principal else {
         return error_redirect(&provider, "link_requires_user");
     };
+    // A linked identity is a way in that outlives this session.
+    if require_recent_sign_in(&state, &user, &headers)
+        .await
+        .is_err()
+    {
+        return error_redirect_link(&provider, "recent_sign_in_required");
+    }
     begin_flow(
         &state,
         &provider,
@@ -477,7 +486,35 @@ async fn begin_flow(
     };
     runtime.pending.insert(csrf.secret().clone(), flow).await;
 
-    redirect_to(auth_url.as_str())
+    let mut resp = redirect_to(auth_url.as_str());
+    let secure = state.use_secure_cookies;
+    let cookie = format!(
+        "{}=1; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
+        flow_cookie_name(csrf.secret(), secure),
+        FLOW_TTL.as_secs(),
+        if secure { "; Secure" } else { "" },
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+/// Marks the browser that started the flow for `csrf_state`. Without it an
+/// attacker could have a victim complete the attacker's sign-in. One cookie
+/// per flow, so tabs don't invalidate each other.
+fn flow_cookie_name(csrf_state: &str, secure: bool) -> String {
+    let prefix = if secure { "__Host-" } else { "" };
+    format!("{prefix}towonel_oidc_{csrf_state}")
+}
+
+fn started_flow(headers: &HeaderMap, csrf_state: &str, secure: bool) -> bool {
+    let name = flow_cookie_name(csrf_state, secure);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|h| session::find_cookie(h, &name).is_some())
 }
 
 #[derive(Debug, Deserialize)]
@@ -522,6 +559,9 @@ pub(super) async fn callback(
     let (Some(code), Some(csrf_state)) = (params.code, params.state) else {
         return error_redirect(&provider, "bad_callback");
     };
+    if !started_flow(&headers, &csrf_state, state.use_secure_cookies) {
+        return error_redirect(&provider, "expired_or_unknown_state");
+    }
     let Some(flow) = runtime.pending.remove(&csrf_state).await else {
         return error_redirect(&provider, "expired_or_unknown_state");
     };
@@ -813,7 +853,9 @@ async fn current_session_user_id(
     let Some(cookie_header) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
         return Ok(None);
     };
-    let Some(cookie_value) = session::extract_from_cookie_header(cookie_header) else {
+    let Some(cookie_value) =
+        session::extract_from_cookie_header(cookie_header, state.use_secure_cookies)
+    else {
         return Ok(None);
     };
     let Some((session_id, token_hash)) = session::parse(cookie_value) else {
@@ -1431,5 +1473,20 @@ mod tests {
     fn defaults_when_absent() {
         assert_eq!(sanitize_next(None), "/");
         assert_eq!(sanitize_next(Some("")), "/");
+    }
+
+    #[test]
+    fn only_the_browser_that_started_a_flow_can_finish_it() {
+        use super::{HeaderMap, HeaderValue, header, started_flow};
+        let cookies = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, HeaderValue::from_str(v).unwrap());
+            h
+        };
+        let mine = cookies("a=b; __Host-towonel_oidc_abc=1");
+        assert!(started_flow(&mine, "abc", true));
+        assert!(!started_flow(&mine, "ab", true));
+        assert!(!started_flow(&HeaderMap::new(), "abc", true));
+        assert!(!started_flow(&cookies("towonel_oidc_abc=1"), "abc", true));
     }
 }

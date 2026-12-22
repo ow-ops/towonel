@@ -6,7 +6,7 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder
 use utoipa::{Modify, OpenApi};
 use utoipa_swagger_ui::SwaggerUi;
 
-use crate::hub::auth::session::COOKIE_NAME;
+use crate::hub::auth::session::SECURE_COOKIE_NAME;
 
 struct UserSecurity;
 
@@ -16,8 +16,8 @@ impl Modify for UserSecurity {
         components.add_security_scheme(
             "session_cookie",
             SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
-                COOKIE_NAME,
-                "Session cookie set by `POST /v1/auth/login`.",
+                SECURE_COOKIE_NAME,
+                "Session cookie set by `POST /v1/auth/login`; `towonel_session` on a hub without HTTPS.",
             ))),
         );
         components.add_security_scheme(

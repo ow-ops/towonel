@@ -43,6 +43,9 @@ enum Command {
     /// Run the node (hub and/or edge) -- same as invoking the binary with
     /// no subcommand. Kept for scripts that want an explicit verb.
     Serve,
+    /// Probe the node this environment configures; fails when a role is down.
+    /// The container image's health check.
+    Healthcheck,
     /// Manage tenant keypairs.
     Tenant {
         #[command(subcommand)]
@@ -563,6 +566,7 @@ pub async fn run() -> anyhow::Result<()> {
 
     match cli.command {
         None | Some(Command::Serve) => run_node().await,
+        Some(Command::Healthcheck) => admin::healthcheck::run(&config::NodeConfig::load()?).await,
         Some(Command::Agent { action: None, args }) => Box::pin(towonel_agent::run(args)).await,
         Some(Command::Tenant { action }) => match action {
             TenantAction::Init { key_path } => {

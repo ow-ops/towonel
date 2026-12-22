@@ -40,6 +40,7 @@ mod m20260927_000001_mesh_exit_node_unadvertised_at;
 mod m20260927_000002_mesh_device_services;
 mod m20261119_000000_user_port_quota;
 mod m20261120_000000_entry_log_version;
+mod m20261222_000000_tenant_cascade_triggers;
 
 pub struct Migrator;
 
@@ -90,6 +91,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260927_000002_mesh_device_services::Migration),
             Box::new(m20261119_000000_user_port_quota::Migration),
             Box::new(m20261120_000000_entry_log_version::Migration),
+            Box::new(m20261222_000000_tenant_cascade_triggers::Migration),
         ]
     }
 }

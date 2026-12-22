@@ -11,6 +11,7 @@ use towonel_common::time::now_ms;
 use tracing::warn;
 use utoipa::ToSchema;
 
+use crate::config::DEFAULT_IROH_PORT;
 use crate::hub::auth::middleware::Principal;
 use crate::hub::db::port_reservations::{NewPortReservation, PortProtocol, PortReservationRow};
 use crate::hub::db::users::UserRow;
@@ -22,11 +23,16 @@ use super::{
 
 pub(super) const MIN_RESERVABLE_PORT: u16 = 1024;
 
-const HUB_RESERVED_PORTS: &[u16] = &[4443, 8443, 51820];
+/// Ports the hub and the edge listen on themselves by default; no tenant gets
+/// them, not even from the operator.
+pub(super) const fn is_infrastructure_port(protocol: PortProtocol, port: u16) -> bool {
+    match protocol {
+        PortProtocol::Tcp => matches!(port, 80 | 443 | 4443 | 8443),
+        PortProtocol::Udp => port == DEFAULT_IROH_PORT,
+    }
+}
 
-/// The edge's own HTTP/TLS listeners; never reservable, even by the operator.
-const EDGE_LISTENER_PORTS: &[u16] = &[80, 443];
-
+/// Holds no [`is_infrastructure_port`].
 const AUTO_PICK_START: u16 = 10_000;
 const AUTO_PICK_END: u16 = 32_767;
 
@@ -131,6 +137,7 @@ impl From<PortReservationRow> for PortRowWithTenant {
     ),
     security(("session_cookie" = []), ("api_key" = []), ("operator_key" = [])),
 )]
+#[expect(clippy::too_many_lines, reason = "linear reservation flow")]
 pub(super) async fn post_port(
     State(state): State<Arc<AppState>>,
     principal: Principal,
@@ -160,7 +167,7 @@ pub(super) async fn post_port(
     };
 
     if let Some(p) = req.preferred
-        && let Err(msg) = validate_port_allowed(p, operator)
+        && let Err(msg) = validate_port_allowed(protocol, p, operator)
     {
         return invalid_request(msg);
     }
@@ -190,13 +197,20 @@ pub(super) async fn post_port(
         Err(resp) => return resp,
     };
     let (selected_ip, port, port_end) =
-        match pick_slot(&state, &req, span, protocol, &allowed).await {
+        match pick_slot(&state, &tenant_id, &req, span, protocol, &allowed).await {
             Ok(slot) => slot,
             Err(resp) => return resp,
         };
 
-    if let Some(resp) =
-        reject_overlap(&state, selected_ip.as_deref(), protocol, port, port_end).await
+    if let Some(resp) = reject_overlap(
+        &state,
+        &tenant_id,
+        selected_ip.as_deref(),
+        protocol,
+        port,
+        port_end,
+    )
+    .await
     {
         return resp;
     }
@@ -516,28 +530,14 @@ pub(super) async fn get_available_ports(
             return internal_error();
         }
     };
-    let ips = available_ips(&state);
-    let used: std::collections::HashSet<u16> = if ips.is_empty() {
-        existing
-            .into_iter()
-            .filter(|r| r.protocol == protocol && r.ip_address.is_none())
-            .flat_map(|r| r.port..=r.port_end)
-            .collect()
-    } else {
-        existing
-            .into_iter()
-            .filter(|r| {
-                r.protocol == protocol
-                    && r.ip_address
-                        .as_deref()
-                        .is_some_and(|ip| ips.iter().any(|i| i == ip))
-            })
-            .flat_map(|r| r.port..=r.port_end)
-            .collect()
-    };
+    let used: std::collections::HashSet<u16> = existing
+        .into_iter()
+        .filter(|r| r.protocol == protocol)
+        .flat_map(|r| r.port..=r.port_end)
+        .collect();
 
     let ports: Vec<u16> = (AUTO_PICK_START..=AUTO_PICK_END)
-        .filter(|p| !used.contains(p) && !HUB_RESERVED_PORTS.contains(p))
+        .filter(|p| !used.contains(p))
         .take(count as usize)
         .collect();
 
@@ -553,6 +553,7 @@ pub(super) async fn get_available_ports(
 /// an existing range is caught here, under the per-protocol port lock.
 async fn reject_overlap(
     state: &Arc<AppState>,
+    tenant_id: &TenantId,
     ip: Option<&str>,
     protocol: PortProtocol,
     start: u16,
@@ -560,7 +561,7 @@ async fn reject_overlap(
 ) -> Option<Response> {
     match state
         .db
-        .find_overlapping_reservations(ip, protocol, start, end)
+        .find_overlapping_reservations(tenant_id, ip, protocol, start, end)
         .await
     {
         Ok(rows) => rows.first().map(|r| {
@@ -628,14 +629,10 @@ fn requested_span(
             state.max_udp_port_range
         )));
     }
-    if let Err(msg) = validate_port_allowed(start, operator) {
+    if let Err(msg) = validate_port_allowed(protocol, start, operator) {
         return Err(invalid_request(msg));
     }
-    if let Some(p) = HUB_RESERVED_PORTS
-        .iter()
-        .chain(EDGE_LISTENER_PORTS)
-        .find(|p| (start..=end).contains(p))
-    {
+    if let Some(p) = (start..=end).find(|p| is_infrastructure_port(protocol, *p)) {
         return Err(invalid_request(format!(
             "range {start}-{end} covers port {p}, which is reserved by the hub/edge"
         )));
@@ -645,6 +642,7 @@ fn requested_span(
 
 async fn pick_slot(
     state: &Arc<AppState>,
+    tenant_id: &TenantId,
     req: &ReservePortRequest,
     span: Option<(u16, u16)>,
     protocol: PortProtocol,
@@ -653,6 +651,7 @@ async fn pick_slot(
     if let Some((start, end)) = span {
         let ip = pick_ip_for_span(
             state,
+            tenant_id,
             protocol,
             req.ip.as_deref(),
             start,
@@ -662,7 +661,7 @@ async fn pick_slot(
         .await?;
         return Ok((ip, start, end));
     }
-    let (ip, port) = select_ip_and_port(state, req, protocol, allowed_regions).await?;
+    let (ip, port) = select_ip_and_port(state, tenant_id, req, protocol, allowed_regions).await?;
     Ok((ip, port, port))
 }
 
@@ -670,6 +669,7 @@ async fn pick_slot(
 /// whole span free. `None` is the shared pool of setups without public IPs.
 async fn pick_ip_for_span(
     state: &Arc<AppState>,
+    tenant_id: &TenantId,
     protocol: PortProtocol,
     requested_ip: Option<&str>,
     start: u16,
@@ -707,7 +707,7 @@ async fn pick_ip_for_span(
 
     let existing = load_reservations(state, "span ip pick").await?;
     for ip in &region_ips {
-        let used = used_ports(&existing, protocol, Some(ip));
+        let used = used_ports(&existing, tenant_id, protocol, Some(ip));
         if (start..=end).all(|p| !used.contains(&p)) {
             return Ok(Some(ip.clone()));
         }
@@ -724,7 +724,7 @@ async fn pick_ip_for_span(
 }
 
 /// The operator may go below [`MIN_RESERVABLE_PORT`]; users may not.
-fn validate_port_allowed(port: u16, operator: bool) -> Result<(), String> {
+fn validate_port_allowed(protocol: PortProtocol, port: u16, operator: bool) -> Result<(), String> {
     if port == 0 {
         return Err("port 0 is not reservable".to_string());
     }
@@ -733,7 +733,7 @@ fn validate_port_allowed(port: u16, operator: bool) -> Result<(), String> {
             "port {port} is below the reservable floor ({MIN_RESERVABLE_PORT})"
         ));
     }
-    if HUB_RESERVED_PORTS.contains(&port) || EDGE_LISTENER_PORTS.contains(&port) {
+    if is_infrastructure_port(protocol, port) {
         return Err(format!("port {port} is reserved by the hub/edge"));
     }
     Ok(())
@@ -825,6 +825,7 @@ fn find_edge_for_ip(state: &Arc<AppState>, ip: Option<&str>) -> Option<EdgeInfo>
 
 async fn select_ip_and_port(
     state: &Arc<AppState>,
+    tenant_id: &TenantId,
     req: &ReservePortRequest,
     protocol: PortProtocol,
     allowed_regions: &[String],
@@ -851,16 +852,18 @@ async fn select_ip_and_port(
         }
         let p = match req.preferred {
             Some(p) => p,
-            None => pick_free_port_for_ip(state, protocol, Some(ip), allowed_regions).await?,
+            None => {
+                pick_free_port_for_ip(state, tenant_id, protocol, Some(ip), allowed_regions).await?
+            }
         };
         return Ok((Some(ip.clone()), p));
     }
     match req.preferred {
         Some(p) => {
-            let ip = pick_ip_for_port(state, protocol, p, allowed_regions).await?;
+            let ip = pick_ip_for_port(state, tenant_id, protocol, p, allowed_regions).await?;
             Ok((Some(ip), p))
         }
-        None => pick_ip_and_port(state, protocol, allowed_regions).await,
+        None => pick_ip_and_port(state, tenant_id, protocol, allowed_regions).await,
     }
 }
 
@@ -876,26 +879,31 @@ async fn load_reservations(
     })
 }
 
-/// Ports already reserved for `protocol` on `ip` (`None` = the shared,
-/// IP-less pool).
+/// Ports `tenant_id` can't reserve for `protocol` on `ip` (`None` = the
+/// shared, IP-less pool). A port has one tenant whatever the IP: routes are
+/// keyed by port, so a second tenant's service would be refused.
 fn used_ports(
     rows: &[PortReservationRow],
+    tenant_id: &TenantId,
     protocol: PortProtocol,
     ip: Option<&str>,
 ) -> std::collections::HashSet<u16> {
     rows.iter()
-        .filter(|r| r.protocol == protocol && r.ip_address.as_deref() == ip)
+        .filter(|r| {
+            r.protocol == protocol && (r.tenant_id != *tenant_id || r.ip_address.as_deref() == ip)
+        })
         .flat_map(|r| r.port..=r.port_end)
         .collect()
 }
 
-/// First port in the auto-pick range that is neither `used` nor hub-reserved.
+/// First port in the auto-pick range that isn't `used`.
 fn first_free_port(used: &std::collections::HashSet<u16>) -> Option<u16> {
-    (AUTO_PICK_START..=AUTO_PICK_END).find(|p| !used.contains(p) && !HUB_RESERVED_PORTS.contains(p))
+    (AUTO_PICK_START..=AUTO_PICK_END).find(|p| !used.contains(p))
 }
 
 async fn pick_ip_and_port(
     state: &Arc<AppState>,
+    tenant_id: &TenantId,
     protocol: PortProtocol,
     allowed_regions: &[String],
 ) -> Result<(Option<String>, u16), Response> {
@@ -917,20 +925,22 @@ async fn pick_ip_and_port(
                 ),
             ));
         }
-        let port = first_free_port(&used_ports(&existing, protocol, None)).ok_or_else(|| {
-            conflict(
-                "port_pool_exhausted",
-                format!(
-                    "no free {} port in {AUTO_PICK_START}..={AUTO_PICK_END}",
-                    protocol.as_str()
-                ),
-            )
-        })?;
+        let port = first_free_port(&used_ports(&existing, tenant_id, protocol, None)).ok_or_else(
+            || {
+                conflict(
+                    "port_pool_exhausted",
+                    format!(
+                        "no free {} port in {AUTO_PICK_START}..={AUTO_PICK_END}",
+                        protocol.as_str()
+                    ),
+                )
+            },
+        )?;
         return Ok((None, port));
     }
 
     for ip in &ips {
-        if let Some(port) = first_free_port(&used_ports(&existing, protocol, Some(ip))) {
+        if let Some(port) = first_free_port(&used_ports(&existing, tenant_id, protocol, Some(ip))) {
             return Ok((Some(ip.clone()), port));
         }
     }
@@ -949,6 +959,7 @@ async fn pick_ip_and_port(
 /// public IP (nothing to assign) or the port is taken on every IP.
 async fn pick_ip_for_port(
     state: &Arc<AppState>,
+    tenant_id: &TenantId,
     protocol: PortProtocol,
     port: u16,
     allowed_regions: &[String],
@@ -968,13 +979,7 @@ async fn pick_ip_for_port(
 
     let existing = load_reservations(state, "ip-for-port pick").await?;
     for ip in &ips {
-        let taken = existing.iter().any(|r| {
-            r.protocol == protocol
-                && r.port <= port
-                && port <= r.port_end
-                && r.ip_address.as_deref() == Some(ip.as_str())
-        });
-        if !taken {
+        if !used_ports(&existing, tenant_id, protocol, Some(ip)).contains(&port) {
             return Ok(ip.clone());
         }
     }
@@ -990,6 +995,7 @@ async fn pick_ip_for_port(
 
 async fn pick_free_port_for_ip(
     state: &Arc<AppState>,
+    tenant_id: &TenantId,
     protocol: PortProtocol,
     ip: Option<&str>,
     allowed_regions: &[String],
@@ -1004,7 +1010,7 @@ async fn pick_free_port_for_ip(
         }
     }
     let existing = load_reservations(state, "auto-pick for ip").await?;
-    first_free_port(&used_ports(&existing, protocol, ip)).ok_or_else(|| {
+    first_free_port(&used_ports(&existing, tenant_id, protocol, ip)).ok_or_else(|| {
         let ip_label = ip.unwrap_or("shared");
         conflict(
             "port_pool_exhausted",
@@ -1019,32 +1025,44 @@ async fn pick_free_port_for_ip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use PortProtocol::{Tcp, Udp};
 
     #[test]
     fn validate_blocks_floor() {
-        assert!(validate_port_allowed(1023, false).is_err());
-        assert!(validate_port_allowed(22, false).is_err());
-        assert!(validate_port_allowed(80, false).is_err());
+        assert!(validate_port_allowed(Tcp, 1023, false).is_err());
+        assert!(validate_port_allowed(Tcp, 22, false).is_err());
+        assert!(validate_port_allowed(Tcp, 80, false).is_err());
     }
 
     #[test]
     fn validate_blocks_hub_ports() {
         for operator in [false, true] {
-            for port in [0, 80, 443, 4443, 8443, 51820] {
-                assert!(validate_port_allowed(port, operator).is_err(), "{port}");
+            for port in [0, 80, 443, 4443, 8443] {
+                assert!(
+                    validate_port_allowed(Tcp, port, operator).is_err(),
+                    "{port}"
+                );
+            }
+            for port in [0, 51820] {
+                assert!(
+                    validate_port_allowed(Udp, port, operator).is_err(),
+                    "{port}"
+                );
             }
         }
     }
 
     #[test]
     fn validate_allows_normal_port() {
-        validate_port_allowed(22000, false).unwrap();
-        validate_port_allowed(9000, false).unwrap();
+        validate_port_allowed(Udp, 8443, false).unwrap();
+        validate_port_allowed(Tcp, 51820, false).unwrap();
+        validate_port_allowed(Tcp, 22000, false).unwrap();
+        validate_port_allowed(Tcp, 9000, false).unwrap();
     }
 
     #[test]
     fn validate_lets_operator_below_floor() {
-        validate_port_allowed(22, true).unwrap();
-        validate_port_allowed(1023, true).unwrap();
+        validate_port_allowed(Tcp, 22, true).unwrap();
+        validate_port_allowed(Tcp, 1023, true).unwrap();
     }
 }

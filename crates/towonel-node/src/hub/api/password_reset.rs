@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Deserialize;
@@ -12,8 +12,10 @@ use crate::config::LDAP_PROVIDER_ID;
 use crate::hub::auth::password;
 use crate::hub::db::auth_tokens::NewAuthToken;
 
-use super::verify::{hash_token, mint_token};
-use super::{AppState, error_response, internal_error, invalid_request, json_ok};
+use super::verify::{form_page, hash_token, html_page, link_expired_page, mint_token};
+use super::{
+    AppState, error_response, internal_error, invalid_request, json_ok, may_send_account_mail,
+};
 
 /// Shorter than verification: a leaked reset link grants full account access.
 const RESET_TTL_MS: i64 = 60 * 60 * 1000;
@@ -44,7 +46,9 @@ pub(super) async fn post_request(
     axum::Json(body): axum::Json<RequestRequest>,
 ) -> Response {
     let email = body.email.trim();
-    let email_key = email.to_lowercase();
+    if !may_send_account_mail(&state, "reset", email).await {
+        return generic_ok();
+    }
 
     // Spawn the DB+SMTP work so the response time is independent of whether
     // the email exists, closing the user-enumeration timing oracle. OIDC-only
@@ -74,14 +78,6 @@ pub(super) async fn post_request(
             }
         });
     }
-
-    let counter = state
-        .login_limiter
-        .get_with(email_key, async {
-            Arc::new(std::sync::atomic::AtomicU32::new(0))
-        })
-        .await;
-    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     generic_ok()
 }
@@ -133,15 +129,71 @@ pub(super) async fn post_confirm(
     State(state): State<Arc<AppState>>,
     axum::Json(body): axum::Json<ConfirmRequest>,
 ) -> Response {
-    if let Err(msg) = validate_password(&body.new_password) {
-        return invalid_request(msg);
-    }
-    let Some(hash) = hash_token(&body.token) else {
-        return error_response(
+    match reset_password(&state, &body).await {
+        ResetOutcome::Ok => json_ok(serde_json::json!({"ok": true})),
+        ResetOutcome::BadPassword(msg) => invalid_request(msg),
+        ResetOutcome::InvalidToken => error_response(
             StatusCode::BAD_REQUEST,
             "token_invalid",
             "invalid or expired token",
-        );
+        ),
+        ResetOutcome::Internal => internal_error(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ConfirmQuery {
+    token: String,
+}
+
+/// Where the mailed link leads on a hub without a console.
+pub(super) async fn get_confirm(Query(q): Query<ConfirmQuery>) -> Response {
+    form_page(
+        "Choose a new password",
+        "confirm/form",
+        &q.token,
+        "<input type=\"password\" name=\"new_password\" autocomplete=\"new-password\" \
+         minlength=\"8\" maxlength=\"128\" required> ",
+        "Set password",
+    )
+}
+
+/// The browser's side of [`get_confirm`].
+pub(super) async fn post_confirm_form(
+    State(state): State<Arc<AppState>>,
+    axum::Form(body): axum::Form<ConfirmRequest>,
+) -> Response {
+    match reset_password(&state, &body).await {
+        ResetOutcome::Ok => html_page(
+            StatusCode::OK,
+            "Password updated",
+            "You can sign in with your new password now.",
+        ),
+        ResetOutcome::BadPassword(msg) => {
+            html_page(StatusCode::BAD_REQUEST, "Password not updated", msg)
+        }
+        ResetOutcome::InvalidToken => link_expired_page(),
+        ResetOutcome::Internal => html_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Something went wrong",
+            "We couldn't update your password. Try again in a minute.",
+        ),
+    }
+}
+
+enum ResetOutcome {
+    Ok,
+    BadPassword(&'static str),
+    InvalidToken,
+    Internal,
+}
+
+async fn reset_password(state: &AppState, body: &ConfirmRequest) -> ResetOutcome {
+    if let Err(msg) = validate_password(&body.new_password) {
+        return ResetOutcome::BadPassword(msg);
+    }
+    let Some(hash) = hash_token(&body.token) else {
+        return ResetOutcome::InvalidToken;
     };
     let now_ms_i = i64::try_from(now_ms()).unwrap_or(i64::MAX);
     let row = match state
@@ -150,23 +202,17 @@ pub(super) async fn post_confirm(
         .await
     {
         Ok(Some(r)) => r,
-        Ok(None) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "token_invalid",
-                "invalid or expired token",
-            );
-        }
+        Ok(None) => return ResetOutcome::InvalidToken,
         Err(e) => {
             warn!(error = %e, "find_active_password_reset_token failed");
-            return internal_error();
+            return ResetOutcome::Internal;
         }
     };
     let pw_hash = match password::hash(&body.new_password).await {
         Ok(h) => h,
         Err(e) => {
             warn!(error = %e, "password hash failed");
-            return internal_error();
+            return ResetOutcome::Internal;
         }
     };
     match state
@@ -174,15 +220,11 @@ pub(super) async fn post_confirm(
         .consume_password_reset_and_set_password(&row.id, &row.user_id, &pw_hash, now_ms_i)
         .await
     {
-        Ok(true) => json_ok(serde_json::json!({"ok": true})),
-        Ok(false) => error_response(
-            StatusCode::BAD_REQUEST,
-            "token_invalid",
-            "invalid or expired token",
-        ),
+        Ok(true) => ResetOutcome::Ok,
+        Ok(false) => ResetOutcome::InvalidToken,
         Err(e) => {
             warn!(error = %e, "consume_password_reset_and_set_password failed");
-            internal_error()
+            ResetOutcome::Internal
         }
     }
 }

@@ -235,7 +235,16 @@ async fn enroll_if_needed(
                 key_expired = true;
             }
             Err(e) if hub_code(&e) == Some("unauthorized") => {
-                println!("This device was removed from the mesh; adding it again.\n");
+                // An auth key left in a service's config must not undo it.
+                if auth_key.is_some() {
+                    bail!(
+                        "this device was removed from the mesh. To add it again, run `towonel \
+                         mesh up` without the auth key and sign in, or delete {} and run it \
+                         with the key",
+                        state.path().display()
+                    );
+                }
+                println!("This device was removed from the mesh; sign in to add it again.\n");
             }
             Err(e) => return Err(e),
         }
@@ -560,6 +569,44 @@ fn open_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_auth_key_does_not_undo_a_removal() {
+        // Answers everything as the hub answers a removed device, and says
+        // what was asked.
+        let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            drop(asked_tx.send(uri.path().to_string()));
+            let body = serde_json::json!({"error": {"code": "unauthorized", "message": "gone"}});
+            async move { (axum::http::StatusCode::UNAUTHORIZED, axum::Json(body)) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = std::env::temp_dir().join(format!("towonel-cli-test-{}", std::process::id()));
+        let state = StateDir::open(dir.clone()).unwrap();
+        state
+            .save_enrollment(&Enrollment {
+                hub_url,
+                tenant_id: "t".into(),
+                device_id: "d".into(),
+                name: "nas".into(),
+                ipv4: "100.64.0.1".into(),
+                ipv6: "fd00::1".into(),
+            })
+            .unwrap();
+        let err = enroll_if_needed(&state, None, Some("key".into()), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(err.contains("was removed from the mesh"), "{err}");
+        assert!(err.contains("towonel mesh up"), "{err}");
+        assert_eq!(asked.recv().await.unwrap(), "/v1/mesh/netmap");
+        assert!(asked.try_recv().is_err(), "it tried to enroll");
+    }
 
     #[test]
     fn ago_buckets() {

@@ -29,7 +29,8 @@ use std::time::Duration;
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectOptions, ConnectionTrait, Database,
-    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    DatabaseBackend, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use towonel_common::config_entry::SignedConfigEntry;
@@ -62,6 +63,25 @@ pub fn is_unique_violation(e: &anyhow::Error) -> bool {
         DbErr::RecordNotInserted => true,
         _ => false,
     }
+}
+
+/// `pg_advisory_xact_lock` key shared by every hub in a cluster (`b"twnlhubm"`).
+const MIGRATION_LOCK_KEY: i64 = i64::from_be_bytes(*b"twnlhubm");
+
+/// In one transaction, so a failed migration leaves nothing half done, and on
+/// one connection: `SQLite` ones that rebuild a table fail when another pooled
+/// connection still sees the old schema.
+async fn migrate(conn: &DatabaseConnection) -> Result<(), DbErr> {
+    let txn = conn.begin().await?;
+    if txn.get_database_backend() == DatabaseBackend::Postgres {
+        // Hubs sharing a database may start together.
+        txn.execute_unprepared(&format!(
+            "SELECT pg_advisory_xact_lock({MIGRATION_LOCK_KEY})"
+        ))
+        .await?;
+    }
+    Migrator::up(&txn, None).await?;
+    txn.commit().await
 }
 
 /// Storage layer for signed config entries, invites, and edge registrations.
@@ -107,7 +127,7 @@ impl Db {
             .await?;
         }
 
-        Migrator::up(&conn, None).await?;
+        migrate(&conn).await?;
         Ok(Self { conn })
     }
 
@@ -398,12 +418,41 @@ mod tests {
         assert_eq!(db.entry_log_version().await.unwrap(), 3);
     }
 
-    /// Run against a throwaway Postgres to cover its trigger:
+    /// URL of a new database `name` on the throwaway Postgres server:
     /// `TOWONEL_TEST_POSTGRES_URL=postgres://... cargo test -- --ignored postgres`
+    async fn postgres_db(name: &str) -> String {
+        let url = std::env::var("TOWONEL_TEST_POSTGRES_URL").unwrap();
+        let conn = Database::connect(&url).await.unwrap();
+        for sql in [
+            format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+            format!("CREATE DATABASE {name}"),
+        ] {
+            conn.execute_unprepared(&sql).await.unwrap();
+        }
+        let mut url = url::Url::parse(&url).unwrap();
+        url.set_path(name);
+        url.into()
+    }
+
+    fn reservation(
+        tenant_id: TenantId,
+        port: u16,
+    ) -> port_reservations::NewPortReservation<'static> {
+        port_reservations::NewPortReservation {
+            tenant_id,
+            ip_address: None,
+            port,
+            port_end: port,
+            protocol: port_reservations::PortProtocol::Tcp,
+            label: None,
+            claimed_at_ms: 1,
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs TOWONEL_TEST_POSTGRES_URL"]
     async fn postgres_bumps_the_log_version_on_insert() {
-        let url = std::env::var("TOWONEL_TEST_POSTGRES_URL").unwrap();
+        let url = postgres_db("test_log_version").await;
         let db = Db::open(&url, 2, 1).await.unwrap();
         let before = db.entry_log_version().await.unwrap();
         let kp = TenantKeypair::generate();
@@ -412,6 +461,78 @@ mod tests {
         assert_eq!(db.entry_log_version().await.unwrap(), before + 2);
         db.insert(&make_signed_entry(&kp, 2), 2).await.unwrap_err();
         assert_eq!(db.entry_log_version().await.unwrap(), before + 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TOWONEL_TEST_POSTGRES_URL"]
+    async fn postgres_hubs_can_start_together() {
+        let url = postgres_db("test_start_together").await;
+        let open = || Db::open(&url, 2, 1);
+        let (a, b, c) = tokio::join!(open(), open(), open());
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+    }
+
+    /// `TOWONEL_TENANTS` tenants have no invite.
+    #[tokio::test]
+    #[ignore = "needs TOWONEL_TEST_POSTGRES_URL"]
+    async fn postgres_ties_tenant_rows_to_an_invite_only_if_there_is_one() {
+        let url = postgres_db("test_tenant_rows").await;
+        let db = Db::open(&url, 2, 1).await.unwrap();
+        let (fixed, invited) = (TenantKeypair::generate(), TenantKeypair::generate());
+        db.insert_invite(&PendingInvite {
+            invite_id: [1; 16],
+            name: "t",
+            hostnames: &[],
+            secret_hash: [0; 32],
+            tenant_id: invited.id(),
+            pq_public_key: invited.public_key(),
+            expires_at_ms: None,
+            created_at_ms: 1,
+            region: None,
+            failover_regions: &[],
+        })
+        .await
+        .unwrap();
+        for (tenant, port) in [(&fixed, 22000), (&invited, 22001)] {
+            db.insert_port_reservation(&reservation(tenant.id(), port))
+                .await
+                .unwrap();
+        }
+        db.conn
+            .execute_unprepared("DELETE FROM invites")
+            .await
+            .unwrap();
+        let left = db.list_port_reservations(None).await.unwrap();
+        let left: Vec<_> = left.into_iter().map(|r| r.tenant_id).collect();
+        assert_eq!(left, [fixed.id()]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_migration_leaves_the_database_as_it_was() {
+        let path = std::env::temp_dir().join(format!("towonel-migrate-{}.db", std::process::id()));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let conn = Database::connect(&url).await.unwrap();
+        // In the way of a migration some ten steps in.
+        conn.execute_unprepared("CREATE TABLE invites_new (x)")
+            .await
+            .unwrap();
+        assert!(Db::open(&url, 4, 4).await.is_err());
+        let tables = conn
+            .query_all_raw(sea_orm::Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT name FROM sqlite_master WHERE type = 'table'",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(tables.len(), 1);
+
+        conn.execute_unprepared("DROP TABLE invites_new")
+            .await
+            .unwrap();
+        Db::open(&url, 4, 4).await.unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

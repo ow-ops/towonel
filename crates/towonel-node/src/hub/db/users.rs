@@ -125,8 +125,9 @@ impl Db {
         Ok(result.rows_affected == 1)
     }
 
-    pub async fn disable_user(&self, id: &str, now_ms: i64) -> anyhow::Result<()> {
-        users::Entity::update_many()
+    /// `false` when no such user exists.
+    pub async fn disable_user(&self, id: &str, now_ms: i64) -> anyhow::Result<bool> {
+        let result = users::Entity::update_many()
             .col_expr(
                 users::Column::DisabledAtMs,
                 sea_orm::sea_query::Expr::value(now_ms),
@@ -138,7 +139,7 @@ impl Db {
             .filter(users::Column::Id.eq(id))
             .exec(&self.conn)
             .await?;
-        Ok(())
+        Ok(result.rows_affected == 1)
     }
 
     /// Clears `disabled_at_ms`. Returns `false` when no user has this id.

@@ -1,9 +1,10 @@
 #![allow(dead_code, reason = "consumed by web routes once mounted")]
 
-use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, QueryTrait};
+use towonel_common::identity::TenantId;
 
-use super::Db;
-use super::entities::tenant_ownership;
+use super::entities::{tenant_ownership, users};
+use super::{Db, bytes_to_array};
 
 pub struct NewTenantOwnership<'a> {
     pub user_id: &'a str,
@@ -71,6 +72,27 @@ impl Db {
         Ok(rows.into_iter().map(|r| r.invite_id).collect())
     }
 
+    pub async fn list_tenants_for_user(&self, user_id: &str) -> anyhow::Result<Vec<TenantId>> {
+        let rows = tenant_ownership::Entity::find()
+            .filter(tenant_ownership::Column::UserId.eq(user_id))
+            .all(&self.conn)
+            .await?;
+        tenant_ids(rows)
+    }
+
+    pub async fn list_tenants_of_disabled_users(&self) -> anyhow::Result<Vec<TenantId>> {
+        let disabled = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .filter(users::Column::DisabledAtMs.is_not_null())
+            .into_query();
+        let rows = tenant_ownership::Entity::find()
+            .filter(tenant_ownership::Column::UserId.in_subquery(disabled))
+            .all(&self.conn)
+            .await?;
+        tenant_ids(rows)
+    }
+
     pub async fn list_all_tenant_ownerships(&self) -> anyhow::Result<Vec<TenantOwnershipRow>> {
         let rows = tenant_ownership::Entity::find().all(&self.conn).await?;
         Ok(rows.into_iter().map(into_row).collect())
@@ -94,6 +116,15 @@ impl Db {
             .await?;
         Ok(result.rows_affected)
     }
+}
+
+fn tenant_ids(rows: Vec<tenant_ownership::Model>) -> anyhow::Result<Vec<TenantId>> {
+    rows.into_iter()
+        .map(|r| {
+            let id = bytes_to_array::<32>(r.tenant_id, "tenant_ownership.tenant_id")?;
+            Ok(TenantId::from_bytes(&id))
+        })
+        .collect()
 }
 
 fn into_row(m: tenant_ownership::Model) -> TenantOwnershipRow {

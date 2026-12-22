@@ -22,6 +22,23 @@ pub fn wildcard_lookup<'m, V>(
     wildcard_lookup_ascii_lower(&ascii_lowercase_cow(hostname), get)
 }
 
+/// Whether the wildcard `pattern` (`*.example.eu`) covers `hostname`: exactly
+/// one label deep, as [`wildcard_lookup`] resolves it. Both lowercase.
+#[must_use]
+pub fn wildcard_covers(pattern: &str, hostname: &str) -> bool {
+    pattern
+        .strip_prefix("*.")
+        .and_then(|suffix| hostname.strip_suffix(suffix))
+        .and_then(|prefix| prefix.strip_suffix('.'))
+        .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+}
+
+/// Whether some hostname matches both patterns. Both lowercase.
+#[must_use]
+pub fn patterns_overlap(a: &str, b: &str) -> bool {
+    a == b || wildcard_covers(a, b) || wildcard_covers(b, a)
+}
+
 /// Same as [`wildcard_lookup`] but skips the lowercasing step; the caller has
 /// already produced an ASCII-lowercase key.
 pub fn wildcard_lookup_ascii_lower<'m, V>(

@@ -11,15 +11,19 @@ use utoipa::ToSchema;
 
 use crate::hub::auth::backup_codes;
 use crate::hub::auth::middleware::Principal;
-use crate::hub::auth::{password, totp};
+use crate::hub::auth::totp;
 use crate::hub::db::admin_actions::NewAdminAction;
 use crate::hub::db::user_backup_codes::NewBackupCode;
 use crate::hub::db::user_totp::UserTotpRow;
 
-use super::auth::{client_ip_key, reauth_rate_limited, record_login_failure};
+use super::auth::{
+    client_ip_key, forgive_login_failures, reauth_rate_limited, reauthenticate,
+    record_login_failure, require_recent_sign_in,
+};
 use super::signup_invites::{now_ms_i64, principal_actor, random_code};
 use super::{
-    AppState, error_response, internal_error, invalid_request, json_ok, unauthorized, user_required,
+    AppState, TWOFA_MAX_ATTEMPTS_PER_USER, error_response, internal_error, invalid_request,
+    json_ok, unauthorized, user_required,
 };
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -36,6 +40,8 @@ pub(super) struct ConfirmRequest {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub(super) struct DisableRequest {
+    /// Accounts without a password need a recent sign-in instead.
+    #[serde(default)]
     password: String,
     code: String,
 }
@@ -96,26 +102,35 @@ pub(super) async fn get_status(
     tag = "2fa",
     responses(
         (status = 200, description = "Pending secret issued; returns `secret_base32` and `otpauth_url`"),
-        (status = 403, description = "Only user accounts have 2FA"),
+        (status = 403, description = "Only user accounts have 2FA, or the sign-in is not recent enough"),
         (status = 409, description = "2FA already enabled"),
     ),
-    security(("session_cookie" = []), ("api_key" = [])),
+    security(("session_cookie" = [])),
 )]
 pub(super) async fn post_setup(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     principal: Principal,
 ) -> Response {
     let Principal::User(ref user) = principal else {
         return user_required("2FA management is per-user");
     };
-    if let Ok(Some(row)) = state.db.find_user_totp(&user.id).await
-        && row.confirmed_at_ms.is_some()
-    {
-        return error_response(
-            StatusCode::CONFLICT,
-            "twofa_already_enabled",
-            "2FA is already enabled",
-        );
+    if let Err(resp) = require_recent_sign_in(&state, user, &headers).await {
+        return resp;
+    }
+    match state.db.find_user_totp(&user.id).await {
+        Ok(Some(row)) if row.confirmed_at_ms.is_some() => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "twofa_already_enabled",
+                "2FA is already enabled",
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(error = %e, "find_user_totp failed");
+            return internal_error();
+        }
     }
 
     let secret = totp::generate_secret();
@@ -289,42 +304,28 @@ pub(super) async fn post_disable(
         return user_required("2FA management is per-user");
     };
     let ip_key = client_ip_key(&state.trusted_proxies, &peer, &headers);
-    if let Some(resp) = reauth_rate_limited(&state, &ip_key).await {
-        return resp;
-    }
+    let row = match state.db.find_user_totp(&user.id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return twofa_not_enabled(),
+        Err(e) => {
+            warn!(error = %e, "find_user_totp failed");
+            return internal_error();
+        }
+    };
     // Both factors required so a session-hijack attacker can't silently
     // strip 2FA. Pending (never-confirmed) rows accept password-only.
-    let Ok(Some(row)) = state.db.find_user_totp(&user.id).await else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "twofa_not_enabled",
-            "2FA is not enabled",
-        );
-    };
+    if let Err(resp) = reauthenticate(&state, user, &body.password, &headers, &ip_key).await {
+        return resp;
+    }
     if row.confirmed_at_ms.is_none() {
-        if !matches!(
-            password::verify(&body.password, &user.password_hash).await,
-            Ok(true)
-        ) {
-            record_login_failure(&state, &user.email, &ip_key).await;
-            return unauthorized("invalid credentials");
-        }
         if let Err(e) = state.db.delete_user_totp(&user.id).await {
             warn!(error = %e, "delete_user_totp failed");
             return internal_error();
         }
         return json_ok(serde_json::json!({"ok": true}));
     }
-
-    if !matches!(
-        password::verify(&body.password, &user.password_hash).await,
-        Ok(true)
-    ) {
-        record_login_failure(&state, &user.email, &ip_key).await;
-        return unauthorized("invalid credentials");
-    }
-    if !verify_code_or_backup(&state, user, &row, body.code.trim()).await {
-        return unauthorized("invalid code");
+    if let Err(resp) = check_second_factor(&state, user, &row, &body.code, &ip_key).await {
+        return resp;
     }
 
     let now = now_ms_i64();
@@ -372,47 +373,32 @@ pub(super) async fn post_disable(
 )]
 pub(super) async fn post_regenerate(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     principal: Principal,
     axum::Json(body): axum::Json<RegenerateRequest>,
 ) -> Response {
     let Principal::User(ref user) = principal else {
         return user_required("2FA management is per-user");
     };
-    let Ok(Some(row)) = state.db.find_user_totp(&user.id).await else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "twofa_not_enabled",
-            "2FA is not enabled",
-        );
-    };
-    if row.confirmed_at_ms.is_none() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "twofa_not_enabled",
-            "2FA is not enabled",
-        );
+    let ip_key = client_ip_key(&state.trusted_proxies, &peer, &headers);
+    if let Some(resp) = reauth_rate_limited(&state, &ip_key).await {
+        return resp;
     }
-    let secret = match totp::unseal(&row.secret_encrypted, &state.kek) {
-        Ok(s) => s,
+    let row = match state.db.find_user_totp(&user.id).await {
+        Ok(Some(r)) if r.confirmed_at_ms.is_some() => r,
+        Ok(_) => return twofa_not_enabled(),
         Err(e) => {
-            warn!(error = %e, "totp unseal failed");
+            warn!(error = %e, "find_user_totp failed");
             return internal_error();
         }
     };
-    let last_used = row.last_used_step.and_then(|v| u64::try_from(v).ok());
-    let Ok(step) = totp::verify_code(&secret, body.code.trim(), now_unix(), last_used) else {
+    // A backup code must not mint its own replacements.
+    if backup_codes::looks_like_backup_code(body.code.trim()) {
         return unauthorized("invalid code");
-    };
-    let Ok(step_i) = i64::try_from(step) else {
-        return internal_error();
-    };
-    match state.db.set_totp_last_used_step(&user.id, step_i).await {
-        Ok(true) => {}
-        Ok(false) => return unauthorized("invalid code"),
-        Err(e) => {
-            warn!(error = %e, "set_totp_last_used_step failed");
-            return internal_error();
-        }
+    }
+    if let Err(resp) = check_second_factor(&state, user, &row, &body.code, &ip_key).await {
+        return resp;
     }
 
     let now = now_ms_i64();
@@ -426,9 +412,52 @@ pub(super) async fn post_regenerate(
     json_ok(serde_json::json!({ "backup_codes": codes }))
 }
 
+fn twofa_not_enabled() -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "twofa_not_enabled",
+        "2FA is not enabled",
+    )
+}
+
+/// [`verify_code_or_backup`] within a per-user budget of attempts, whatever
+/// their IP or login challenge. Spending it takes the password or a session,
+/// so strangers can't lock the account.
+pub(super) async fn check_second_factor(
+    state: &Arc<AppState>,
+    user: &crate::hub::db::users::UserRow,
+    row: &UserTotpRow,
+    code: &str,
+    ip_key: &str,
+) -> Result<(), Response> {
+    let account = format!("2fa:{}", user.id);
+    // Counted before verifying, so parallel requests can't overshoot.
+    let attempts = state
+        .twofa_attempt_limiter
+        .get_with(account.clone(), async {
+            Arc::new(std::sync::atomic::AtomicU32::new(0))
+        })
+        .await
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if attempts >= TWOFA_MAX_ATTEMPTS_PER_USER {
+        return Err(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many invalid codes for this account; try again later",
+        ));
+    }
+    if !verify_code_or_backup(state, user, row, code.trim()).await {
+        record_login_failure(state, &account, ip_key).await;
+        return Err(unauthorized("invalid code"));
+    }
+    state.twofa_attempt_limiter.invalidate(&account).await;
+    forgive_login_failures(state, &account, ip_key).await;
+    Ok(())
+}
+
 /// Verify a 6-digit TOTP or a backup code. On a TOTP match the step is
 /// persisted as `last_used_step`; on a backup match the row is consumed.
-pub(super) async fn verify_code_or_backup(
+async fn verify_code_or_backup(
     state: &Arc<AppState>,
     user: &crate::hub::db::users::UserRow,
     row: &UserTotpRow,

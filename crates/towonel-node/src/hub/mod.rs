@@ -12,6 +12,8 @@ pub mod metrics;
 pub mod signing;
 
 #[cfg(test)]
+mod access_tests;
+#[cfg(test)]
 mod api_tests;
 #[cfg(test)]
 mod mesh_peer_tests;
@@ -383,29 +385,22 @@ impl Hub {
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("public_url has no host for WebAuthn rp_id"))?;
         let rp_id = self.p.webauthn_rp_id.as_deref().unwrap_or(host).to_string();
-        let origin_str = format!("{}://{rp_id}", parsed.scheme());
-        let rp_origin = url::Url::parse(&origin_str)
-            .map_err(|e| anyhow::anyhow!("constructed WebAuthn origin invalid: {e}"))?;
+        let (rp_origin, other_origin) =
+            webauthn_origins(&parsed, self.p.console_url.as_deref(), &rp_id)
+                .map_err(|e| anyhow::anyhow!("constructed WebAuthn origin invalid: {e}"))?;
+        let mut webauthn = WebauthnBuilder::new(&rp_id, &rp_origin)
+            .map_err(|e| anyhow::anyhow!("WebauthnBuilder::new failed: {e}"))?;
+        if let Some(origin) = &other_origin {
+            webauthn = webauthn.append_allowed_origin(origin);
+        }
         let webauthn = Arc::new(
-            WebauthnBuilder::new(&rp_id, &rp_origin)
-                .map_err(|e| anyhow::anyhow!("WebauthnBuilder::new failed: {e}"))?
+            webauthn
                 .rp_name("Towonel")
                 .build()
                 .map_err(|e| anyhow::anyhow!("Webauthn::build failed: {e}"))?,
         );
 
-        let removed: Vec<towonel_common::identity::TenantId> = db.list_tenant_removals().await?;
-
-        let mut policy = self.p.static_policy.clone();
-        for tid in &removed {
-            policy.remove(tid);
-        }
-        for tenant in db.list_active_tenants().await? {
-            if removed.contains(&tenant.tenant_id) {
-                continue;
-            }
-            policy.register_tenant(&tenant.tenant_id, tenant.pq_public_key, tenant.hostnames);
-        }
+        let policy = load_policy(&db, &self.p.static_policy).await?;
 
         // Election only applies to Postgres; otherwise this is the sole hub.
         let elect = self.p.leader_election
@@ -418,6 +413,7 @@ impl Hub {
             route_tx: self.p.route_tx.clone(),
             topology: self.p.topology_tx.clone(),
             policy: arc_swap::ArcSwap::from_pointee(policy),
+            static_policy: self.p.static_policy.clone(),
             identity: HubIdentity {
                 node_id: self.p.identity.node_id,
                 edge_node_id: self.p.identity.edge_node_id,
@@ -442,6 +438,7 @@ impl Hub {
             kek: Arc::clone(&self.p.kek),
             refresh_limiter: api::new_refresh_limiter(),
             login_limiter: api::new_login_limiter(),
+            account_mail_limiter: api::new_login_limiter(),
             ip_login_limiter: api::new_login_limiter(),
             login_sentinel_hash: api::compute_login_sentinel_hash().await?,
             twofa_attempt_limiter: api::new_twofa_attempt_limiter(),
@@ -493,7 +490,14 @@ impl Hub {
                 .leader_db_dsn
                 .clone()
                 .unwrap_or_else(|| db_url.clone());
-            let elector = leader::PgAdvisoryLockElector::new(dsn);
+            let promoted = Arc::clone(&state);
+            let elector = leader::PgAdvisoryLockElector::new(
+                dsn,
+                Box::new(move || {
+                    let state = Arc::clone(&promoted);
+                    Box::pin(async move { reload_tenants(&state).await })
+                }),
+            );
             let is_leader = Arc::clone(&is_leader);
             let gauge = state.metrics.is_leader.clone();
             let shutdown = leader_shutdown.clone();
@@ -620,6 +624,56 @@ impl Hub {
 
         serve_result
     }
+}
+
+/// The origins browsers report for `rp_id`, port included: those of the public
+/// and console URLs on that host.
+fn webauthn_origins(
+    public_url: &url::Url,
+    console_url: Option<&str>,
+    rp_id: &str,
+) -> Result<(url::Url, Option<url::Url>), url::ParseError> {
+    let console = console_url.and_then(|u| url::Url::parse(u).ok());
+    let mut origins = std::iter::once(public_url)
+        .chain(console.as_ref())
+        .filter(|u| u.host_str() == Some(rp_id))
+        .map(|u| url::Url::parse(&u.origin().ascii_serialization()));
+    let Some(first) = origins.next().transpose()? else {
+        let origin = url::Url::parse(&format!("{}://{rp_id}", public_url.scheme()))?;
+        return Ok((origin, None));
+    };
+    Ok((first, origins.next().transpose()?))
+}
+
+/// The tenants to serve: static ones plus active invites, without those an
+/// operator removed or whose owner is disabled.
+async fn load_policy(
+    db: &db::Db,
+    static_policy: &towonel_common::ownership::OwnershipPolicy,
+) -> anyhow::Result<towonel_common::ownership::OwnershipPolicy> {
+    let mut policy = static_policy.clone();
+    for tenant in db.list_active_tenants().await? {
+        policy.register_tenant(&tenant.tenant_id, tenant.pq_public_key, tenant.hostnames);
+    }
+    for tenant in db.list_tenant_removals().await? {
+        policy.remove(&tenant);
+    }
+    for tenant in db.list_tenants_of_disabled_users().await? {
+        policy.remove(&tenant);
+    }
+    Ok(policy)
+}
+
+/// Rebuild tenant state from the database, to catch up with a previous leader or
+/// with a user being enabled again.
+async fn reload_tenants(state: &api::AppState) -> anyhow::Result<()> {
+    let guard = state.invite_lock.lock().await;
+    let policy = load_policy(&state.db, &state.static_policy).await?;
+    state.policy.store(Arc::new(policy));
+    drop(guard);
+    api::reload_config(state).await?;
+    api::trigger_route_rebuild(state);
+    Ok(())
 }
 
 /// Drains `route_rebuild_notify` and runs one rebuild per wake. Bursts
@@ -839,5 +893,23 @@ mod tests {
         assert!(path.exists(), "blank env must trigger file generation");
         assert!(!key.is_empty());
         drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn webauthn_origins_keep_the_ports_of_the_sites_users_visit() {
+        let public = url::Url::parse("https://hub.test:8443/base").unwrap();
+        let text = |u: url::Url| u.origin().ascii_serialization();
+        let origin =
+            |console, rp_id| text(super::webauthn_origins(&public, console, rp_id).unwrap().0);
+        let (hub, console) =
+            super::webauthn_origins(&public, Some("https://hub.test"), "hub.test").unwrap();
+        assert_eq!(text(hub), "https://hub.test:8443");
+        assert_eq!(text(console.unwrap()), "https://hub.test");
+        assert_eq!(origin(None, "hub.test"), "https://hub.test:8443");
+        assert_eq!(
+            origin(Some("https://console.test:9000"), "console.test"),
+            "https://console.test:9000"
+        );
+        assert_eq!(origin(None, "other.test"), "https://other.test");
     }
 }

@@ -19,15 +19,18 @@ use crate::config::{LDAP_PROVIDER_ID, LdapConfig};
 use crate::hub::db::users::UserRow;
 
 use super::auth::{
-    client_ip_key, enrolled_second_factors, issue_login_challenge_response, issue_session_response,
-    reauth_rate_limited, record_login_failure, validate_email,
+    client_ip_key, enrolled_second_factors, forgive_login_failures, issue_login_challenge_response,
+    issue_session_response, reauth_rate_limited, record_login_failure, validate_email,
 };
 use super::oidc::{AutoLink, maybe_auto_link, signup_via_oidc};
 use super::signup_invites::now_ms_i64;
 use super::{AppState, error_response, internal_error, unauthorized};
 
 const LDAP_TIMEOUT: Duration = Duration::from_secs(10);
+const SUCCESS: u32 = 0;
 const INVALID_CREDENTIALS: u32 = 49;
+const BUSY: u32 = 51;
+const UNAVAILABLE: u32 = 52;
 const USERNAME_MAX_LEN: usize = 256;
 const PASSWORD_MAX_LEN: usize = 1024;
 
@@ -124,10 +127,17 @@ impl LdapRuntime {
             .simple_bind(&entry.dn, password)
             .await
             .context("user bind")?;
-        if bind.rc == INVALID_CREDENTIALS {
-            return Ok(None);
+        // Locked, expired or restricted accounts are refused with other codes;
+        // answering those differently would confirm the username.
+        match bind.rc {
+            SUCCESS => {}
+            BUSY | UNAVAILABLE => anyhow::bail!("user bind: {bind}"),
+            INVALID_CREDENTIALS => return Ok(None),
+            _ => {
+                warn!(result = %bind, "directory refused the user bind");
+                return Ok(None);
+            }
         }
-        bind.success().context("user bind")?;
 
         let subject = attr_value(&entry, &self.cfg.id_attr).with_context(|| {
             format!(
@@ -260,7 +270,7 @@ pub(super) async fn post_login(
             );
         }
     };
-    state.login_limiter.invalidate(&limiter_key).await;
+    forgive_login_failures(&state, &limiter_key, &ip_key).await;
 
     let user = match resolve_user(&state, &ldap, dir_user).await {
         Ok(u) => u,
@@ -271,7 +281,6 @@ pub(super) async fn post_login(
         Err(resp) => return resp,
     };
     if methods.is_empty() {
-        state.ip_login_limiter.invalidate(&ip_key).await;
         issue_session_response(&state, &user.id, &user.email, &user.role).await
     } else {
         issue_login_challenge_response(&state, &user.id, &methods).await

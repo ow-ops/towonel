@@ -10,10 +10,11 @@ use crate::hub::auth::middleware::{OperatorPrincipal, Principal};
 use crate::hub::db::admin_actions::NewAdminAction;
 use crate::hub::db::users::UserRow;
 
+use super::mesh::notify_mesh_change;
 use super::signup_invites::{now_ms_i64, principal_actor, random_code};
 use super::{
     AppState, Pagination, internal_error, invalid_request, json_ok, json_ok_paged, not_found,
-    paginate,
+    paginate, suspend_tenant,
 };
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -100,8 +101,9 @@ pub(super) async fn get_user(
     tag = "users",
     params(("id" = String, Path, description = "User id")),
     responses(
-        (status = 200, description = "User disabled and their sessions revoked"),
+        (status = 200, description = "User disabled, their sessions revoked and their tunnels stopped"),
         (status = 400, description = "Cannot disable yourself"),
+        (status = 404, description = "User does not exist"),
     ),
     security(("operator_key" = [])),
 )]
@@ -117,13 +119,31 @@ pub(super) async fn post_user_disable(
     }
 
     let now = now_ms_i64();
-    if let Err(e) = state.db.disable_user(&id, now).await {
-        warn!(error = %e, "disable_user failed");
-        return internal_error();
+    match state.db.disable_user(&id, now).await {
+        Ok(true) => {}
+        Ok(false) => return not_found("user does not exist"),
+        Err(e) => {
+            warn!(error = %e, "disable_user failed");
+            return internal_error();
+        }
     }
     if let Err(e) = state.db.delete_sessions_for_user(&id).await {
         warn!(error = %e, "delete_sessions_for_user failed");
     }
+    // Their rows stay, so enabling the user brings the tunnels back.
+    let guard = state.invite_lock.lock().await;
+    match state.db.list_tenants_for_user(&id).await {
+        Ok(tenants) => {
+            for tenant in tenants {
+                suspend_tenant(&state, tenant);
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "list_tenants_for_user failed");
+            return internal_error();
+        }
+    }
+    drop(guard);
 
     let (actor_kind, actor_user_id) = principal_actor(&actor);
     if let Err(e) = state
@@ -152,7 +172,7 @@ pub(super) async fn post_user_disable(
     tag = "users",
     params(("id" = String, Path, description = "User id")),
     responses(
-        (status = 200, description = "User enabled; enabling an active user is a no-op"),
+        (status = 200, description = "User enabled and their tunnels restored; enabling an active user is a no-op"),
         (status = 404, description = "User not found"),
     ),
     security(("operator_key" = [])),
@@ -170,6 +190,10 @@ pub(super) async fn post_user_enable(
             warn!(error = %e, "enable_user failed");
             return internal_error();
         }
+    }
+    if let Err(e) = restore_tenants(&state, &id).await {
+        warn!(error = %e, "restoring the user's tenants failed");
+        return internal_error();
     }
 
     let (actor_kind, actor_user_id) = principal_actor(&actor);
@@ -191,6 +215,14 @@ pub(super) async fn post_user_enable(
     }
 
     json_ok(serde_json::json!({"ok": true}))
+}
+
+async fn restore_tenants(state: &AppState, user_id: &str) -> anyhow::Result<()> {
+    crate::hub::reload_tenants(state).await?;
+    for tenant in state.db.list_tenants_for_user(user_id).await? {
+        notify_mesh_change(state, tenant);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
