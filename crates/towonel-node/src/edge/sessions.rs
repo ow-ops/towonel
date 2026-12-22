@@ -125,7 +125,7 @@ pub struct SessionRegistry {
     metrics: EdgeMetrics,
     max_per_tenant: usize,
     iroh_per_tenant: papaya::HashMap<TenantId, AtomicUsize>,
-    /// Serializes membership transitions (`register` / `record_tenant` /
+    /// Serializes membership transitions (`register` / `bind_tenant` /
     /// `remove_if_current`) so a supersede+reconnect can't race the
     /// slot-release decision.
     membership: Mutex<()>,
@@ -152,8 +152,30 @@ impl SessionRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Binds the agent to its verified tenant; `Some(false)` when the tenant is
+    /// at its connection limit. `None`, with nothing recorded, unless the
+    /// connection is still the agent's registered session: a slot taken for a
+    /// superseded one would never be released.
+    pub fn record_tenant_if_current(
+        &self,
+        agent_id: EndpointId,
+        conn_stable_id: usize,
+        tenant_id: TenantId,
+    ) -> Option<bool> {
+        let _membership = self.lock_membership();
+        self.get(&agent_id)
+            .is_some_and(|s| s.conn_stable_id() == conn_stable_id)
+            .then(|| self.bind_tenant(agent_id, tenant_id))
+    }
+
+    #[cfg(test)]
     pub fn record_tenant(&self, agent_id: EndpointId, tenant_id: TenantId) -> bool {
         let _membership = self.lock_membership();
+        self.bind_tenant(agent_id, tenant_id)
+    }
+
+    /// Callers hold the membership lock.
+    fn bind_tenant(&self, agent_id: EndpointId, tenant_id: TenantId) -> bool {
         let tenants = self.tenants.pin();
         if tenants.contains_key(&agent_id) {
             return true;
@@ -310,6 +332,17 @@ impl SessionRegistry {
     pub fn close_tls(&self, code: u32, reason: &[u8]) {
         for (_, session) in &self.by_id.pin() {
             if session.is_tls() {
+                session.close(code, reason);
+            }
+        }
+    }
+
+    /// Closes the sessions of the agents `matches` accepts; each one's serving
+    /// task then unregisters it and tells the hub.
+    pub fn close_where(&self, matches: impl Fn(&EndpointId) -> bool, code: u32, reason: &[u8]) {
+        for (agent_id, session) in &self.by_id.pin() {
+            if matches(agent_id) {
+                info!(agent = %agent_id.fmt_short(), "closing session of revoked agent");
                 session.close(code, reason);
             }
         }

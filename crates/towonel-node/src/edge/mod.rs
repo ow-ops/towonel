@@ -3,6 +3,8 @@ mod admission_tests;
 pub mod health;
 pub mod hub_client;
 pub mod hub_link;
+#[cfg(test)]
+mod limits_tests;
 pub mod proxy_protocol;
 pub mod router;
 pub mod sessions;
@@ -46,9 +48,10 @@ use crate::config::ProxyProtocolConfig;
 /// 16 KiB is more than enough for any realistic `ClientHello`.
 const PEEK_BUF_SIZE: usize = 16_384;
 
-/// Retry budget for plain HTTP request-head peeking.
-const PEEK_MAX_ATTEMPTS: u32 = 20;
+/// Peeked bytes keep the socket readable, so waiting for the rest is a poll. The
+/// delay doubles up to the maximum so a dribbling client costs little CPU.
 const PEEK_RETRY_DELAY: Duration = Duration::from_millis(5);
+const PEEK_RETRY_DELAY_MAX: Duration = Duration::from_millis(100);
 
 /// Wall-clock bound on peeking, including silent or incomplete handshakes.
 const PEEK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -105,6 +108,21 @@ fn max_udp_sessions_from_env() -> usize {
 /// (`reason="tcp_inflight"`). Clamped to what `RLIMIT_NOFILE` can back.
 /// Override with the `TOWONEL_EDGE_MAX_INFLIGHT_CONNECTIONS` env var.
 const DEFAULT_MAX_INFLIGHT_CONNECTIONS: usize = 50_000;
+
+/// One source may hold at most a `1/SOURCE_SHARE` part of a client-facing cap.
+const SOURCE_SHARE: usize = 4;
+
+/// In-flight TCP connections one client address may hold. Generous by default:
+/// a NAT, or a load balancer without PROXY protocol, puts many clients behind
+/// one address. Override with `TOWONEL_EDGE_MAX_CONNECTIONS_PER_SOURCE`.
+fn max_connections_per_source(max_inflight: usize) -> usize {
+    std::env::var("TOWONEL_EDGE_MAX_CONNECTIONS_PER_SOURCE")
+        .ok()
+        .as_deref()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| (max_inflight / SOURCE_SHARE).max(1))
+}
 
 /// Fds held outside client connections (listeners, iroh socket, hub link,
 /// epoll), reserved so the health server can still accept at the cap.
@@ -290,9 +308,11 @@ impl Edge {
         });
 
         let max_inflight = max_inflight_connections();
+        let max_per_source = max_connections_per_source(max_inflight);
         let drain_timeout = drain_timeout_from_env();
         info!(
             max_inflight,
+            max_per_source,
             ?drain_timeout,
             "edge connection cap configured"
         );
@@ -303,6 +323,7 @@ impl Edge {
             proxy_protocol: Arc::clone(&self.proxy_protocol),
             hub_client: self.hub_client.clone(),
             connection_permits: Arc::new(tokio::sync::Semaphore::new(max_inflight)),
+            connections_by_source: Arc::new(PerSource::new(max_per_source)),
         });
         // Long-lived agent connections get their own pool: if they drew
         // from the client `connection_permits`, the shutdown drain (which
@@ -373,6 +394,7 @@ impl Edge {
                 metrics,
                 hub_client,
                 permits,
+                QuicHandshakes::default(),
                 shutdown.clone(),
             )));
         }
@@ -398,6 +420,7 @@ impl Edge {
             tasks.push(tokio::spawn(route_sync_loop(
                 stream,
                 router,
+                Arc::clone(&self.sessions),
                 shutdown.clone(),
             )));
         }
@@ -440,6 +463,7 @@ impl Edge {
 async fn route_sync_loop(
     mut stream: hub_client::RouteStream,
     router: Arc<Router>,
+    sessions: Arc<SessionRegistry>,
     shutdown: CancellationToken,
 ) {
     use tokio_stream::StreamExt;
@@ -451,6 +475,7 @@ async fn route_sync_loop(
                 Some(table) => {
                     let count = table.len();
                     router.replace(table);
+                    sessions.close_where(|id| !router.is_known_agent(id), 403, b"unknown agent");
                     info!(hostnames = count, "dynamic route update applied");
                 }
                 None => break,
@@ -460,6 +485,67 @@ async fn route_sync_loop(
     info!("route stream closed, stopping sync loop");
 }
 
+/// Pending QUIC handshakes at once, kept out of the agent pool for the same
+/// reason as [`TLS_HANDSHAKES_IN_FLIGHT`].
+const QUIC_HANDSHAKES_IN_FLIGHT: usize = 256;
+const QUIC_HANDSHAKES_PER_SOURCE: usize = 16;
+const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct QuicHandshakes {
+    permits: Arc<tokio::sync::Semaphore>,
+    by_source: Arc<PerSource>,
+}
+
+impl Default for QuicHandshakes {
+    fn default() -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(QUIC_HANDSHAKES_IN_FLIGHT)),
+            by_source: Arc::new(PerSource::new(QUIC_HANDSHAKES_PER_SOURCE)),
+        }
+    }
+}
+
+/// Held until the handshake ends.
+type HandshakeSlot = (tokio::sync::OwnedSemaphorePermit, Option<SourceSlot>);
+
+impl QuicHandshakes {
+    /// `None` when the connection was refused or sent a Retry.
+    fn admit(
+        &self,
+        incoming: iroh::endpoint::Incoming,
+        metrics: &EdgeMetrics,
+    ) -> Option<(iroh::endpoint::Incoming, HandshakeSlot)> {
+        let source = match incoming.remote_addr() {
+            iroh::endpoint::IncomingAddr::Ip(addr) => Some(addr.ip()),
+            _ => None,
+        };
+        // A spoofed source never sees the Retry, so it costs no slot and uses up
+        // no one else's. A relayed peer has no address to prove.
+        if source.is_some() && !incoming.remote_addr_validated() {
+            if let Err(e) = incoming.retry() {
+                debug!(error = %e, "sending QUIC retry failed");
+            }
+            return None;
+        }
+        let slot =
+            Arc::clone(&self.permits)
+                .try_acquire_owned()
+                .ok()
+                .and_then(|permit| match source {
+                    Some(ip) => self.by_source.enter(ip).map(|slot| (permit, Some(slot))),
+                    None => Some((permit, None)),
+                });
+        if slot.is_none() {
+            metrics.connections_rejected_overload.iroh_agent.inc();
+        }
+        slot.map(|slot| (incoming, slot))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "accept-loop state threaded through; a context struct would only rename the list"
+)]
 async fn iroh_accept_loop(
     endpoint: Arc<Endpoint>,
     sessions: Arc<SessionRegistry>,
@@ -467,6 +553,7 @@ async fn iroh_accept_loop(
     metrics: EdgeMetrics,
     hub_client: Option<Arc<dyn HubClient>>,
     agent_permits: Arc<tokio::sync::Semaphore>,
+    handshakes: QuicHandshakes,
     shutdown: CancellationToken,
 ) {
     info!("edge iroh accept loop ready");
@@ -483,20 +570,26 @@ async fn iroh_accept_loop(
             info!("edge iroh endpoint closed, stopping accept loop");
             return;
         };
-        let Ok(permit) = Arc::clone(&agent_permits).try_acquire_owned() else {
-            metrics.connections_rejected_overload.iroh_agent.inc();
-            drop(incoming);
+        let Some((incoming, handshake_slot)) = handshakes.admit(incoming, &metrics) else {
             continue;
         };
         let sessions = Arc::clone(&sessions);
         let router = Arc::clone(&router);
         let metrics = metrics.clone();
         let hub_client = hub_client.clone();
+        let agent_permits = Arc::clone(&agent_permits);
         tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(e) =
-                handle_inbound_agent(incoming, sessions, router, metrics, hub_client).await
-            {
+            let handshake = quic_handshake(incoming, &metrics).await;
+            drop(handshake_slot);
+            let Some(conn) = handshake else {
+                return;
+            };
+            let Ok(_permit) = agent_permits.try_acquire_owned() else {
+                metrics.connections_rejected_overload.iroh_agent.inc();
+                conn.close(503, b"edge at its agent connection limit");
+                return;
+            };
+            if let Err(e) = serve_agent_conn(conn, sessions, router, metrics, hub_client).await {
                 debug!(error = %e, "inbound agent connection ended with error");
             }
         });
@@ -512,33 +605,43 @@ const TLS_HANDSHAKES_IN_FLIGHT: usize = 256;
 /// would otherwise lock out every agent.
 const TLS_HANDSHAKES_PER_SOURCE: usize = 16;
 
-/// In-flight TLS handshakes per source address, IPv6 grouped by /64.
-#[derive(Default)]
-struct HandshakesBySource(std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>);
+/// Slots held per source address, at most `cap` each, IPv6 grouped by /64.
+struct PerSource {
+    cap: usize,
+    held: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
 
 struct SourceSlot {
-    by_source: Arc<HandshakesBySource>,
+    by_source: Arc<PerSource>,
     source: std::net::IpAddr,
 }
 
-impl HandshakesBySource {
+impl PerSource {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            held: std::sync::Mutex::default(),
+        }
+    }
+
     fn enter(self: &Arc<Self>, peer: std::net::IpAddr) -> Option<SourceSlot> {
-        let source = match peer {
+        // Dual-stack sockets report IPv4 peers as v4-mapped, all in one /64.
+        let source = match peer.to_canonical() {
             std::net::IpAddr::V6(v6) => {
                 std::net::IpAddr::V6((u128::from(v6) & (!0u128 << 64)).into())
             }
             v4 @ std::net::IpAddr::V4(_) => v4,
         };
-        let mut pending = self
-            .0
+        let mut held = self
+            .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = pending.entry(source).or_insert(0);
-        if *count >= TLS_HANDSHAKES_PER_SOURCE {
+        let count = held.entry(source).or_insert(0);
+        if *count >= self.cap {
             return None;
         }
         *count = count.saturating_add(1);
-        drop(pending);
+        drop(held);
         Some(SourceSlot {
             by_source: Arc::clone(self),
             source,
@@ -548,15 +651,15 @@ impl HandshakesBySource {
 
 impl Drop for SourceSlot {
     fn drop(&mut self) {
-        let mut pending = self
+        let mut held = self
             .by_source
-            .0
+            .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = pending.get_mut(&self.source) {
+        if let Some(count) = held.get_mut(&self.source) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                pending.remove(&self.source);
+                held.remove(&self.source);
             }
         }
     }
@@ -577,7 +680,7 @@ async fn tls_accept_loop(
     shutdown: CancellationToken,
 ) {
     let handshakes = Arc::new(tokio::sync::Semaphore::new(TLS_HANDSHAKES_IN_FLIGHT));
-    let by_source = Arc::new(HandshakesBySource::default());
+    let by_source = Arc::new(PerSource::new(TLS_HANDSHAKES_PER_SOURCE));
     loop {
         let (tcp, peer_addr) = tokio::select! {
             biased;
@@ -639,26 +742,22 @@ async fn tls_accept_loop(
     }
 }
 
-async fn handle_inbound_agent(
+async fn quic_handshake(
     incoming: iroh::endpoint::Incoming,
-    sessions: Arc<SessionRegistry>,
-    router: Arc<Router>,
-    metrics: EdgeMetrics,
-    hub_client: Option<Arc<dyn HubClient>>,
-) -> anyhow::Result<()> {
+    metrics: &EdgeMetrics,
+) -> Option<TunnelConn> {
     let peer_addr = incoming.remote_addr();
-    let conn = match incoming.await {
-        Ok(c) => TunnelConn::Iroh(c),
-        Err(e) => {
-            metrics
-                .sessions_rejected_total
-                .with_label_values(&[session_reject_reason::HANDSHAKE_ERROR])
-                .inc();
-            warn!(?peer_addr, error = %e, "iroh handshake failed");
-            return Err(anyhow::anyhow!("iroh handshake failed: {e}"));
-        }
+    let error = match tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, incoming.into_future()).await {
+        Ok(Ok(conn)) => return Some(TunnelConn::Iroh(conn)),
+        Ok(Err(e)) => e.to_string(),
+        Err(elapsed) => elapsed.to_string(),
     };
-    serve_agent_conn(conn, sessions, router, metrics, hub_client).await
+    metrics
+        .sessions_rejected_total
+        .with_label_values(&[session_reject_reason::HANDSHAKE_ERROR])
+        .inc();
+    warn!(?peer_addr, %error, "iroh handshake failed");
+    None
 }
 
 /// Admits and serves an agent connection whose transport handshake is done.
@@ -686,18 +785,27 @@ async fn serve_agent_conn(
 
     let session = Arc::new(AgentSession::new(agent_id, conn.clone()));
     sessions.register(&session);
+    // A route update between the check above and `register` found no session.
+    if !router.is_known_agent(&agent_id) {
+        conn.close(403, b"unknown agent");
+    }
 
     let accept_loop = {
         let conn = conn.clone();
+        let control_permits = Arc::new(tokio::sync::Semaphore::new(CONTROL_STREAMS_PER_SESSION));
         let sessions = Arc::clone(&sessions);
         let hub_client = hub_client.clone();
         async move {
             while let Ok((send, recv)) = conn.accept_bi().await {
+                let Ok(permit) = Arc::clone(&control_permits).try_acquire_owned() else {
+                    debug!(agent = %agent_id.fmt_short(), "too many control streams; dropping one");
+                    continue;
+                };
                 let hub_client = hub_client.clone();
                 let sessions = Arc::clone(&sessions);
                 let conn = conn.clone();
                 tokio::spawn(handle_agent_stream(
-                    send, recv, conn, agent_id, hub_client, sessions,
+                    send, recv, conn, agent_id, hub_client, sessions, permit,
                 ));
             }
         }
@@ -737,6 +845,8 @@ fn decode_cred_identity(
 const CONTROL_FRAME_MAX_BYTES: usize = 64 * 1024;
 /// 10 s — caps slowloris dribblers; generous for a 64 KiB frame.
 const CONTROL_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Requests one agent may have in flight; it normally sends them one at a time.
+const CONTROL_STREAMS_PER_SESSION: usize = 32;
 const CONTROL_RESET_BODY_WRITE_FAILED: u32 = 1;
 
 async fn handle_agent_stream(
@@ -746,6 +856,7 @@ async fn handle_agent_stream(
     agent_id: iroh::EndpointId,
     hub_client: Option<Arc<dyn HubClient>>,
     sessions: Arc<SessionRegistry>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     match tokio::time::timeout(
         CONTROL_STREAM_TIMEOUT,
@@ -761,14 +872,19 @@ async fn handle_agent_stream(
     .await
     {
         // A topology subscription lives as long as the session, so it runs
-        // outside the deadline.
+        // outside the deadline and the request cap.
         Ok(Some(send)) => {
+            drop(permit);
             let Some(session) = sessions.get(&agent_id) else {
                 return;
             };
             let replaced = session.replace_topology_stream();
             let keepalive = towonel_common::topology::KEEPALIVE;
-            stream_topology(send, &conn, agent_id, hub_client, keepalive, &replaced).await;
+            // Raced here so a write to an agent that stopped reading ends too.
+            tokio::select! {
+                () = stream_topology(send, &conn, agent_id, hub_client, keepalive) => {}
+                () = replaced.cancelled() => {}
+            }
         }
         Ok(None) => {}
         Err(_) => {
@@ -782,15 +898,14 @@ async fn handle_agent_stream(
 }
 
 /// Writes the hub's edge set to `send` on every change, and a keepalive every
-/// `keepalive` in between, until the agent's connection closes, the edge
-/// loses its hub link, or the agent subscribes again (`replaced`).
+/// `keepalive` in between, until the agent's connection closes or the edge
+/// loses its hub link.
 async fn stream_topology(
     mut send: TunnelSend,
     conn: &TunnelConn,
     agent_id: iroh::EndpointId,
     hub_client: Option<Arc<dyn HubClient>>,
     keepalive: Duration,
-    replaced: &CancellationToken,
 ) {
     // `None` without a hub link, and for good from a hub that predates topology.
     let mut topology = hub_client
@@ -832,7 +947,6 @@ async fn stream_topology(
                     break;
                 }
                 _close = conn.closed() => return,
-                () = replaced.cancelled() => return,
                 () = tokio::time::sleep(keepalive) => {
                     written = write_keepalive(&mut send).await;
                 }
@@ -936,7 +1050,10 @@ async fn run_control_stream(
             conn.close(403, b"credential agent_id mismatch");
             return None;
         }
-        if sessions.record_tenant(agent_id, tenant_id) {
+        // `None` once superseded: the newer session presents its own credential.
+        let within_limit =
+            sessions.record_tenant_if_current(agent_id, conn.stable_id(), tenant_id)?;
+        if within_limit {
             client.record_session_added(tenant_id, cred_agent_id).await;
         } else {
             warn!(
@@ -1086,6 +1203,45 @@ struct ConnCtx {
     /// reached new accepts drop the connection and increment
     /// `metrics.connections_rejected_overload.tcp_inflight`.
     connection_permits: Arc<tokio::sync::Semaphore>,
+    /// Keeps one client from holding all of `connection_permits`.
+    connections_by_source: Arc<PerSource>,
+}
+
+#[derive(Debug)]
+struct SourceAtLimit;
+
+impl std::error::Error for SourceAtLimit {}
+
+impl std::fmt::Display for SourceAtLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("client address is at its limit")
+    }
+}
+
+/// Takes the client's slot in `by_source`, held as long as its connection or
+/// session. A trusted proxy that named no client (`proxied` false: a PROXY
+/// `LOCAL` header, or a TCP or UDP service, where none is read) can stand for
+/// many clients and is exempt.
+fn admit_source(
+    ctx: &ConnCtx,
+    by_source: &Arc<PerSource>,
+    client: std::net::IpAddr,
+    proxied: bool,
+) -> Result<Option<SourceSlot>, SourceAtLimit> {
+    if !proxied && ctx.proxy_protocol.is_trusted(client) {
+        return Ok(None);
+    }
+    by_source.enter(client).map(Some).ok_or(SourceAtLimit)
+}
+
+fn admit_tcp_source(
+    ctx: &ConnCtx,
+    client: std::net::IpAddr,
+    proxied: bool,
+) -> Result<Option<SourceSlot>, SourceAtLimit> {
+    admit_source(ctx, &ctx.connections_by_source, client, proxied).inspect_err(|_| {
+        ctx.metrics.connections_rejected_overload.tcp_source.inc();
+    })
 }
 
 /// Dispatch a single incoming TCP connection: peek the SNI and pass through
@@ -1194,24 +1350,30 @@ async fn pick_agent_and_open_stream(
     }))
 }
 
-/// Peek bytes until a full TLS record is visible in the kernel buffer,
-/// allowing SNI extraction to succeed even when the `ClientHello` is split
-/// across multiple TCP segments. Non-TLS bytes return immediately.
-async fn peek_client_hello(tcp: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+/// Peek until `complete` accepts the bytes in the kernel buffer or `buf` is
+/// full, so a head split across TCP segments is still seen whole.
+async fn peek_until(
+    tcp: &TcpStream,
+    buf: &mut [u8],
+    what: &str,
+    complete: impl Fn(&[u8]) -> bool + Send + Sync,
+) -> std::io::Result<usize> {
     let peek = async {
+        let mut delay = PEEK_RETRY_DELAY;
         loop {
             let n = tcp.peek(buf).await?;
             let peeked = buf.get(..n).unwrap_or(buf);
-            if tls_record_complete(peeked) || n >= buf.len() || not_tls_handshake(peeked) {
+            if complete(peeked) || n >= buf.len() {
                 return Ok(n);
             }
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "client closed before sending ClientHello",
+                    format!("client closed before sending {what}"),
                 ));
             }
-            tokio::time::sleep(PEEK_RETRY_DELAY).await;
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2).min(PEEK_RETRY_DELAY_MAX);
         }
     };
     tokio::time::timeout(PEEK_TIMEOUT, peek)
@@ -1219,9 +1381,17 @@ async fn peek_client_hello(tcp: &TcpStream, buf: &mut [u8]) -> std::io::Result<u
         .unwrap_or_else(|_elapsed| {
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "client did not send a complete ClientHello within the peek timeout",
+                format!("client did not send a complete {what} within the peek timeout"),
             ))
         })
+}
+
+/// Peek the TLS record SNI is extracted from. Non-TLS bytes return immediately.
+async fn peek_client_hello(tcp: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    peek_until(tcp, buf, "ClientHello", |peeked| {
+        tls_record_complete(peeked) || not_tls_handshake(peeked)
+    })
+    .await
 }
 
 const fn not_tls_handshake(buf: &[u8]) -> bool {
@@ -1266,7 +1436,11 @@ async fn resolve_peer_addr(
     let read =
         tokio::time::timeout(PROXY_PROTOCOL_TIMEOUT, proxy_protocol::read_v2(tcp_stream)).await;
     match read {
-        Ok(Ok(addrs)) => {
+        Ok(Ok(None)) => {
+            debug!(immediate = %immediate_peer, "PROXY v2 LOCAL header consumed");
+            Ok((immediate_peer, None))
+        }
+        Ok(Ok(Some(addrs))) => {
             debug!(advertised = %addrs.src, immediate = %immediate_peer, "PROXY v2 header consumed");
             Ok((addrs.src, Some(addrs.dst)))
         }
@@ -1302,6 +1476,8 @@ async fn handle_connection_inner(
                 return Err(e);
             }
         };
+
+    let _source_slot = admit_tcp_source(ctx, peer_addr.ip(), proxied_dst.is_some())?;
 
     let span = info_span!("conn", peer = %peer_addr);
     async move {
@@ -1467,6 +1643,8 @@ async fn handle_http_connection_inner(
             }
         };
 
+    let _source_slot = admit_tcp_source(ctx, peer_addr.ip(), proxied_dst.is_some())?;
+
     let span = info_span!("http_conn", peer = %peer_addr);
     async move {
         let start = Instant::now();
@@ -1546,33 +1724,10 @@ async fn handle_http_connection_inner(
 /// [`peek_client_hello`] for plain HTTP: peek until the full request head
 /// (`\r\n\r\n`) is visible.
 async fn peek_http_request(tcp: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
-    let peek = async {
-        for attempt in 0..PEEK_MAX_ATTEMPTS {
-            let n = tcp.peek(buf).await?;
-            let peeked = buf.get(..n).unwrap_or(buf);
-            if peeked.windows(4).any(|w| w == b"\r\n\r\n") || n >= buf.len() {
-                return Ok(n);
-            }
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "client closed before sending HTTP request",
-                ));
-            }
-            if attempt + 1 < PEEK_MAX_ATTEMPTS {
-                tokio::time::sleep(PEEK_RETRY_DELAY).await;
-            }
-        }
-        tcp.peek(buf).await
-    };
-    tokio::time::timeout(PEEK_TIMEOUT, peek)
-        .await
-        .unwrap_or_else(|_elapsed| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "client did not send a complete HTTP request within the peek timeout",
-            ))
-        })
+    peek_until(tcp, buf, "HTTP request", |peeked| {
+        peeked.windows(4).any(|w| w == b"\r\n\r\n")
+    })
+    .await
 }
 
 async fn peek_http_hostname(tcp: &TcpStream) -> anyhow::Result<String> {
@@ -1714,13 +1869,16 @@ async fn notify_session_removed(
     }
 }
 
+/// How often a listener that failed to bind is tried again.
+const BIND_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
 async fn tcp_listener_reconciler(ctx: Arc<ConnCtx>, shutdown: CancellationToken) {
     let mut active: std::collections::HashMap<u16, ActiveListener> =
         std::collections::HashMap::new();
     let mut rx = ctx.router.subscribe_tcp_listener_changes();
 
     // Reconcile once at boot so existing bindings come up before we wait on changes.
-    reconcile_tcp_listeners(&ctx, &mut active);
+    let mut all_bound = reconcile_tcp_listeners(&ctx, &mut active).await;
 
     loop {
         tokio::select! {
@@ -1730,7 +1888,10 @@ async fn tcp_listener_reconciler(ctx: Arc<ConnCtx>, shutdown: CancellationToken)
                 if res.is_err() {
                     break;
                 }
-                reconcile_tcp_listeners(&ctx, &mut active);
+                all_bound = reconcile_tcp_listeners(&ctx, &mut active).await;
+            }
+            () = tokio::time::sleep(BIND_RETRY_INTERVAL), if !all_bound => {
+                all_bound = reconcile_tcp_listeners(&ctx, &mut active).await;
             }
         }
     }
@@ -1741,10 +1902,11 @@ async fn tcp_listener_reconciler(ctx: Arc<ConnCtx>, shutdown: CancellationToken)
     }
 }
 
-fn reconcile_tcp_listeners(
+/// Returns whether every desired listener is bound.
+async fn reconcile_tcp_listeners(
     ctx: &Arc<ConnCtx>,
     active: &mut std::collections::HashMap<u16, ActiveListener>,
-) {
+) -> bool {
     let desired = ctx.router.desired_tcp_listeners();
     let (mut bound, mut unbound) = (0u32, 0u32);
 
@@ -1762,6 +1924,8 @@ fn reconcile_tcp_listeners(
                 "unbinding tcp listener"
             );
             existing.handle.abort();
+            // The port stays taken until the aborted task has dropped its socket.
+            drop(existing.handle.await);
             unbound += 1;
         }
     }
@@ -1797,6 +1961,7 @@ fn reconcile_tcp_listeners(
             "tcp listeners reconciled"
         );
     }
+    active.len() == desired.len()
 }
 
 struct ActiveListener {
@@ -1808,7 +1973,16 @@ struct ActiveListener {
 /// carries a per-service idle timeout the TCP binding doesn't.
 struct UdpActiveListener {
     binding: towonel_common::routing::UdpListenerBinding,
+    stop: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
+}
+
+impl UdpActiveListener {
+    /// Returns once the listener and its sessions have let go of the socket.
+    async fn stop(self) {
+        self.stop.cancel();
+        drop(self.handle.await);
+    }
 }
 
 /// Try a dual-stack v6 bind first (single FD serving both families), fall back
@@ -1912,6 +2086,7 @@ async fn handle_tcp_connection(
 ) -> anyhow::Result<()> {
     ctx.metrics.total_connections.inc();
     let _active = GaugeGuard::inc(&ctx.metrics.active_connections);
+    let _source_slot = admit_tcp_source(ctx, peer_addr.ip(), false)?;
     let span = info_span!("tcp", peer = %peer_addr, service = %binding.service);
     async move {
         let start = Instant::now();
@@ -2048,6 +2223,19 @@ async fn pipe_tcp(
 /// from under a client that was just being polite.
 const UDP_SESSION_IDLE: Duration = Duration::from_mins(1);
 
+/// How many idle windows a session lives on origin traffic alone. One-way
+/// streaming to a silent client is legitimate, but a client that is gone (or
+/// never existed) must not keep an origin sending to it forever.
+const UDP_ONE_WAY_WINDOWS: u32 = 10;
+
+fn udp_session_deadline(
+    last_traffic: tokio::time::Instant,
+    last_from_client: tokio::time::Instant,
+    idle: Duration,
+) -> tokio::time::Instant {
+    (last_traffic + idle).min(last_from_client + idle.saturating_mul(UDP_ONE_WAY_WINDOWS))
+}
+
 /// Bound on how many datagrams we buffer per session in the channel from
 /// the public UDP socket to the per-session QUIC pump. Drops the oldest on
 /// overflow rather than blocking the listener and stalling other sessions.
@@ -2058,7 +2246,7 @@ async fn udp_listener_reconciler(ctx: Arc<ConnCtx>, shutdown: CancellationToken)
         std::collections::HashMap::new();
     let mut rx = ctx.router.subscribe_udp_listener_changes();
 
-    reconcile_udp_listeners(&ctx, &mut active);
+    let mut all_bound = reconcile_udp_listeners(&ctx, &mut active).await;
 
     loop {
         tokio::select! {
@@ -2068,19 +2256,23 @@ async fn udp_listener_reconciler(ctx: Arc<ConnCtx>, shutdown: CancellationToken)
                 if res.is_err() {
                     break;
                 }
-                reconcile_udp_listeners(&ctx, &mut active);
+                all_bound = reconcile_udp_listeners(&ctx, &mut active).await;
+            }
+            () = tokio::time::sleep(BIND_RETRY_INTERVAL), if !all_bound => {
+                all_bound = reconcile_udp_listeners(&ctx, &mut active).await;
             }
         }
     }
     for (_, existing) in active.drain() {
-        existing.handle.abort();
+        existing.stop().await;
     }
 }
 
-fn reconcile_udp_listeners(
+/// Returns whether every desired listener is bound.
+async fn reconcile_udp_listeners(
     ctx: &Arc<ConnCtx>,
     active: &mut std::collections::HashMap<u16, UdpActiveListener>,
-) {
+) -> bool {
     let desired = ctx.router.desired_udp_listeners();
     let (mut bound, mut unbound) = (0u32, 0u32);
 
@@ -2097,7 +2289,7 @@ fn reconcile_udp_listeners(
                 service = %existing.binding.service,
                 "unbinding udp listener"
             );
-            existing.handle.abort();
+            existing.stop().await;
             unbound += 1;
         }
     }
@@ -2122,15 +2314,18 @@ fn reconcile_udp_listeners(
                 continue;
             }
         };
+        let stop = CancellationToken::new();
         let handle = tokio::spawn(udp_listen_loop(
             Arc::new(tokio_socket),
             binding.clone(),
             Arc::clone(ctx),
+            stop.clone(),
         ));
         active.insert(
             *port,
             UdpActiveListener {
                 binding: binding.clone(),
+                stop,
                 handle,
             },
         );
@@ -2144,6 +2339,7 @@ fn reconcile_udp_listeners(
             "udp listeners reconciled"
         );
     }
+    active.len() == desired.len()
 }
 
 fn bind_udp_port(
@@ -2174,20 +2370,30 @@ fn bind_udp_port(
 /// doesn't serialize on a mutex.
 type UdpSessions = papaya::HashMap<std::net::SocketAddr, mpsc::Sender<bytes::Bytes>>;
 
-/// Receive-buffer chunk for the UDP listener. Each datagram is split off the
-/// chunk as a refcounted `Bytes` (no copy, no per-datagram allocation); a
+/// Largest datagram copied out of the receive chunk.
+const UDP_COPY_MAX: usize = MAX_UDP_DATAGRAM / 4;
+
+/// Receive-buffer chunk for the UDP listener. Large datagrams are split off the
+/// chunk as a refcounted `Bytes`, smaller ones copied ([`UDP_COPY_MAX`]); a
 /// fresh chunk is allocated only once the remainder dips below one max-size
 /// datagram. Zeroed because `recvmsg` needs an initialized slice.
 const UDP_RECV_CHUNK: usize = 4 * MAX_UDP_DATAGRAM;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one receive loop; splitting would only pass its counters and maps around"
+)]
 async fn udp_listen_loop(
     socket: Arc<UdpSocket>,
     binding: towonel_common::routing::UdpListenerBinding,
     ctx: Arc<ConnCtx>,
+    stop: CancellationToken,
 ) {
     let binding = Arc::new(binding);
     let sessions: Arc<UdpSessions> = Arc::new(UdpSessions::new());
     let session_cap = max_udp_sessions_from_env();
+    let by_source = Arc::new(PerSource::new((session_cap / SOURCE_SHARE).max(1)));
+    let mut pumps = tokio::task::JoinSet::new();
 
     // Per-datagram hot path: resolve the tenant's counter child once.
     let tenant_bytes_in = ctx.metrics.tenant_counters(&binding.tenant).bytes_in;
@@ -2218,17 +2424,21 @@ async fn udp_listen_loop(
         }
         let Some(recv_buf) = chunk.get_mut(..MAX_UDP_DATAGRAM) else {
             warn!(service = %binding.service, "udp recv chunk too small; stopping listener");
-            return;
+            break;
         };
-        let (n, peer_addr, local_dst) =
-            match udp_source::recv_from_with_dst(&socket, &mut cmsg, recv_buf).await {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(service = %binding.service, "udp recv error: {e}");
-                    continue;
-                }
-            };
-        let datagram = chunk.split_to(n).freeze();
+        let received = tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            res = udp_source::recv_from_with_dst(&socket, &mut cmsg, recv_buf) => res,
+        };
+        let (n, peer_addr, local_dst) = match received {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(service = %binding.service, "udp recv error: {e}");
+                continue;
+            }
+        };
+        let datagram = take_datagram(&mut chunk, n);
 
         // Get-or-create the session sender. A stale entry (closed channel,
         // pump exited) is recreated in place. New sessions are refused once
@@ -2245,6 +2455,12 @@ async fn udp_listen_loop(
                         udp_sessions_rejected.inc();
                         continue;
                     }
+                    let Ok(source_slot) = admit_source(&ctx, &by_source, peer_addr.ip(), false)
+                    else {
+                        ctx.metrics.connections_rejected_overload.udp_source.inc();
+                        udp_sessions_rejected.inc();
+                        continue;
+                    };
                     let (tx, rx) = mpsc::channel::<bytes::Bytes>(UDP_SESSION_QUEUE);
                     map.insert(peer_addr, tx.clone());
                     let socket_for_session = Arc::clone(&socket);
@@ -2253,8 +2469,10 @@ async fn udp_listen_loop(
                     let sessions_for_session = Arc::clone(&sessions);
                     let tx_for_cleanup = tx.clone();
                     let active = GaugeGuard::inc(&udp_sessions_active);
-                    tokio::spawn(async move {
+                    while pumps.try_join_next().is_some() {}
+                    pumps.spawn(async move {
                         let _active = active;
+                        let _source_slot = source_slot;
                         udp_session_pump(
                             socket_for_session,
                             peer_addr,
@@ -2290,12 +2508,22 @@ async fn udp_listen_loop(
             tenant_bytes_in.inc_by(n as u64);
         }
     }
+    pumps.shutdown().await;
+}
+
+/// The first `n` bytes of `chunk`. Split off without a copy only when large: a
+/// queued small one would keep the whole chunk allocated.
+fn take_datagram(chunk: &mut bytes::BytesMut, n: usize) -> bytes::Bytes {
+    match chunk.get(..n) {
+        Some(small) if n <= UDP_COPY_MAX => bytes::Bytes::copy_from_slice(small),
+        _ => chunk.split_to(n).freeze(),
+    }
 }
 
 /// One UDP session: receive datagrams from the public socket via `rx`, ship
 /// them over a fresh QUIC stream to an agent, and write the agent's reply
 /// frames back to the public socket addressed at `peer_addr`. The session
-/// ends when either side closes or idle time hits [`UDP_SESSION_IDLE`].
+/// ends when either side closes or [`udp_session_deadline`] passes.
 async fn udp_session_pump(
     socket: Arc<UdpSocket>,
     peer_addr: std::net::SocketAddr,
@@ -2359,22 +2587,29 @@ async fn udp_session_pump(
         // tears down the agent->edge side too. Otherwise a quiet origin
         // would leak one task per session.
         let mut frame_reader = DatagramFrameReader::new();
+        let mut last_traffic = tokio::time::Instant::now();
+        let mut last_from_client = last_traffic;
         loop {
+            let deadline = udp_session_deadline(last_traffic, last_from_client, idle);
             tokio::select! {
-                framed = tokio::time::timeout(idle, rx.recv()) => {
+                () = tokio::time::sleep_until(deadline) => break,
+                framed = rx.recv() => {
                     match framed {
-                        Ok(Some(datagram)) => {
+                        Some(datagram) => {
+                            last_traffic = tokio::time::Instant::now();
+                            last_from_client = last_traffic;
                             if let Err(e) = write_datagram_frame(&mut send_stream, &datagram).await {
                                 debug!(error = %e, "edge->agent udp frame write failed");
                                 break;
                             }
                         }
-                        Ok(None) | Err(_) => break,
+                        None => break,
                     }
                 }
                 read = frame_reader.next(&mut recv_stream) => {
                     match read {
                         Ok(payload) => {
+                            last_traffic = tokio::time::Instant::now();
                             match udp_source::send_to_from(&socket, payload, peer_addr, local_dst).await {
                                 Ok(sent) => {
                                     ctx.metrics.total_bytes_out.inc_by(sent as u64);
@@ -2412,7 +2647,7 @@ mod tests {
 
     /// A connected agent/edge pair over loopback TLS; the edge side is what
     /// `serve_agent_conn` receives.
-    async fn tls_pair(agent_key: &iroh::SecretKey) -> (TlsConn, TlsConn) {
+    pub(super) async fn tls_pair(agent_key: &iroh::SecretKey) -> (TlsConn, TlsConn) {
         let edge = TlsIdentity::new(&iroh::SecretKey::generate()).unwrap();
         let agent = TlsIdentity::new(agent_key).unwrap();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2427,7 +2662,7 @@ mod tests {
         (dialed, accepted.await.unwrap())
     }
 
-    fn router_knowing(agent: &iroh::EndpointId) -> Arc<Router> {
+    pub(super) fn router_knowing(agent: &iroh::EndpointId) -> Arc<Router> {
         let tenant = crate::config::TenantEntry {
             id: hex::encode([1u8; 32]),
             pq_public_key: String::new(),
@@ -2439,7 +2674,7 @@ mod tests {
         Arc::new(Router::load_from_config(&[tenant]).unwrap())
     }
 
-    async fn wait_until(mut done: impl FnMut() -> bool) {
+    pub(super) async fn wait_until(mut done: impl FnMut() -> bool) {
         tokio::time::timeout(TLS_TEST_WAIT, async {
             while !done() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2622,7 +2857,6 @@ mod tests {
                 key.public(),
                 Some(hub),
                 keepalive,
-                &CancellationToken::new(),
             )
             .await;
         });
@@ -2794,6 +3028,7 @@ mod tests {
             proxy_protocol: Arc::default(),
             hub_client: None,
             connection_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            connections_by_source: Arc::new(PerSource::new(1)),
         };
 
         let mut for_udp: self::router::Candidates = smallvec::smallvec![EndpointAddr::new(id)];
@@ -2884,7 +3119,8 @@ mod tests {
             .await
             .unwrap();
         let writer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Longer than one round trip on a slow link.
+            tokio::time::sleep(Duration::from_millis(400)).await;
             client.write_all(b"ice.test\r\n\r\n").await.unwrap();
             client
         });
@@ -2990,15 +3226,12 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
-    #[tokio::test]
-    async fn peek_http_request_returns_partial_head_after_budget() {
-        // Bytes received before a FIN stay peekable; the loop returns them
-        // after its budget and Host extraction fails upstream.
+    #[tokio::test(start_paused = true)]
+    async fn peek_http_request_times_out_on_a_partial_head() {
         let (server, client) = server_side_with(b"GET / HTTP/1.1\r\n").await;
         drop(client);
         let mut buf = [0u8; PEEK_BUF_SIZE];
-        let n = peek_http_request(&server, &mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"GET / HTTP/1.1\r\n");
-        assert!(extract_host_header(&buf[..n]).is_none());
+        let err = peek_http_request(&server, &mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

@@ -21,8 +21,9 @@ pub struct ProxiedAddrs {
 /// originating client and destination addresses. The stream is advanced past the
 /// header so the caller can keep reading the original payload (TLS handshake,
 /// HTTP request, etc.). Returns an error if the bytes don't form a valid v2
-/// PROXY header.
-pub async fn read_v2<R: AsyncRead + Unpin>(stream: &mut R) -> anyhow::Result<ProxiedAddrs> {
+/// PROXY header, and `None` for a `LOCAL` one: the proxy opened the connection
+/// itself (a health check), so its addresses are to be ignored.
+pub async fn read_v2<R: AsyncRead + Unpin>(stream: &mut R) -> anyhow::Result<Option<ProxiedAddrs>> {
     let mut head = [0u8; FIXED_HEADER_LEN];
     stream.read_exact(&mut head).await?;
 
@@ -46,15 +47,19 @@ pub async fn read_v2<R: AsyncRead + Unpin>(stream: &mut R) -> anyhow::Result<Pro
     let header = v2::Header::try_from(buf.as_slice())
         .map_err(|e| anyhow::anyhow!("parse PROXY v2: {e:?}"))?;
 
+    if header.command == v2::Command::Local {
+        return Ok(None);
+    }
+
     match header.addresses {
-        v2::Addresses::IPv4(a) => Ok(ProxiedAddrs {
+        v2::Addresses::IPv4(a) => Ok(Some(ProxiedAddrs {
             src: SocketAddr::from((a.source_address, a.source_port)),
             dst: SocketAddr::from((a.destination_address, a.destination_port)),
-        }),
-        v2::Addresses::IPv6(a) => Ok(ProxiedAddrs {
+        })),
+        v2::Addresses::IPv6(a) => Ok(Some(ProxiedAddrs {
             src: SocketAddr::from((a.source_address, a.source_port)),
             dst: SocketAddr::from((a.destination_address, a.destination_port)),
-        }),
+        })),
         v2::Addresses::Unix(_) | v2::Addresses::Unspecified => {
             anyhow::bail!("unsupported PROXY v2 address family")
         }
@@ -89,7 +94,7 @@ mod tests {
         drop(client);
 
         let parsed = read_v2(&mut server).await.unwrap();
-        assert_eq!(parsed, ProxiedAddrs { src, dst });
+        assert_eq!(parsed, Some(ProxiedAddrs { src, dst }));
 
         let mut rest = Vec::new();
         tokio::io::AsyncReadExt::read_to_end(&mut server, &mut rest)
@@ -112,8 +117,29 @@ mod tests {
 
         assert_eq!(
             read_v2(&mut server).await.unwrap(),
-            ProxiedAddrs { src, dst }
+            Some(ProxiedAddrs { src, dst })
         );
+    }
+
+    #[tokio::test]
+    async fn a_local_header_names_no_client() {
+        let addrs: (SocketAddr, SocketAddr) = (
+            "203.0.113.7:54321".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+        );
+        let local = v2::Version::Two | v2::Command::Local;
+        let with_addrs = v2::Builder::with_addresses(local, v2::Protocol::Stream, addrs)
+            .build()
+            .unwrap();
+        // What HAProxy sends: LOCAL, AF_UNSPEC, no addresses.
+        let mut bare = V2_SIGNATURE.to_vec();
+        bare.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]);
+
+        for header in [with_addrs, bare] {
+            let mut stream = header.as_slice();
+            assert_eq!(read_v2(&mut stream).await.unwrap(), None);
+            assert!(stream.is_empty());
+        }
     }
 
     #[tokio::test]

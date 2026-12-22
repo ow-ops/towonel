@@ -13,10 +13,11 @@ fn context() -> Arc<ConnCtx> {
         proxy_protocol: Arc::default(),
         hub_client: None,
         connection_permits: Arc::new(tokio::sync::Semaphore::new(10)),
+        connections_by_source: Arc::new(PerSource::new(10)),
     })
 }
 
-async fn endpoint(streams: u32) -> Endpoint {
+pub(super) async fn endpoint(streams: u32) -> Endpoint {
     Endpoint::builder(Minimal)
         .alpns(vec![ALPN_TUNNEL.to_vec()])
         .clear_ip_transports()
@@ -32,7 +33,7 @@ async fn endpoint(streams: u32) -> Endpoint {
         .unwrap()
 }
 
-async fn register(
+pub(super) async fn register(
     ctx: &ConnCtx,
     agent: &Endpoint,
     edge: &Endpoint,

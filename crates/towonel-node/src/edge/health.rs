@@ -69,6 +69,10 @@ pub struct TenantCounters {
 pub struct OverloadRejectCounters {
     /// `TOWONEL_EDGE_MAX_INFLIGHT_CONNECTIONS` semaphore exhausted.
     pub tcp_inflight: IntCounter,
+    /// One client address at its `TOWONEL_EDGE_MAX_CONNECTIONS_PER_SOURCE` cap.
+    pub tcp_source: IntCounter,
+    /// One client address at its share of a listener's UDP sessions.
+    pub udp_source: IntCounter,
     /// Per-listener `TOWONEL_EDGE_MAX_UDP_SESSIONS_PER_LISTENER` cap hit.
     pub udp_session: IntCounter,
     /// Agent iroh-connection permit pool exhausted.
@@ -113,13 +117,16 @@ impl OverloadRejectCounters {
             "Connections/sessions dropped because an edge concurrency cap was \
              saturated, by which cap fired (tcp_inflight = global inflight \
              semaphore, udp_session = per-listener UDP session cap, \
-             iroh_agent = agent permit pool, tls_agent = TLS handshake pool or agent permit pool, agent_stream = agent session \
+             tcp_source and udp_source = one client address at its share, \
+             iroh_agent = QUIC handshake pool or agent permit pool, tls_agent = TLS handshake pool or agent permit pool, agent_stream = agent session \
              at its concurrent-stream cap). Sustained values mean an \
              accept-time DoS or an under-sized cap.",
             &["reason"],
         );
         Self {
             tcp_inflight: vec.with_label_values(&[overload_reject_reason::TCP_INFLIGHT]),
+            tcp_source: vec.with_label_values(&[overload_reject_reason::TCP_SOURCE]),
+            udp_source: vec.with_label_values(&[overload_reject_reason::UDP_SOURCE]),
             udp_session: vec.with_label_values(&[overload_reject_reason::UDP_SESSION]),
             iroh_agent: vec.with_label_values(&[overload_reject_reason::IROH_AGENT]),
             tls_agent: vec.with_label_values(&[overload_reject_reason::TLS_AGENT]),
@@ -275,6 +282,8 @@ pub mod session_reject_reason {
 
 pub mod overload_reject_reason {
     pub const TCP_INFLIGHT: &str = "tcp_inflight";
+    pub const TCP_SOURCE: &str = "tcp_source";
+    pub const UDP_SOURCE: &str = "udp_source";
     pub const UDP_SESSION: &str = "udp_session";
     pub const IROH_AGENT: &str = "iroh_agent";
     pub const TLS_AGENT: &str = "tls_agent";
