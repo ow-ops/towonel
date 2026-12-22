@@ -239,7 +239,7 @@
         },
         "dataDir": {
           "default": "/data",
-          "description": "Data directory backed by an emptyDir volume (TOWONEL_DATA_DIR).",
+          "description": "Mount path of the `data` volume, for the hub too (TOWONEL_DATA_DIR).",
           "title": "dataDir",
           "type": "string"
         },

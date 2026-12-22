@@ -12,6 +12,13 @@ allowPrivilegeEscalation (NoNewPrivs would block the file-cap bind of 443/80).
   {{- fail "at least one of hub.enabled or edge.enabled must be true" }}
 {{- end -}}
 {{- $container := $v.controllers.main.containers.main -}}
+{{- $persistence := default dict $v.persistence -}}
+{{- $data := deepCopy (default dict (index $persistence "data")) -}}
+{{- $env := default dict $container.env -}}
+{{- $placed := or $data.type (hasKey $env "TOWONEL_DATA_DIR") (hasKey $env "TOWONEL_HUB_DB_DSN") -}}
+{{- if and $hub.enabled (ne ($env.TOWONEL_HUB_DB_DRIVER | toString) "postgres") (not $placed) }}
+  {{- fail "the hub's SQLite database needs a volume: set persistence.data (type emptyDir loses all tenants when the pod is replaced), or set TOWONEL_HUB_DB_DRIVER to postgres in controllers.main.containers.main.env (envFrom is not visible to the chart)" }}
+{{- end -}}
 
 {{- /* Workload kind + strategy. */ -}}
 {{- $kind := $v.workload.kind | default ($edge.enabled | ternary "daemonset" "deployment") -}}
@@ -23,7 +30,6 @@ allowPrivilegeEscalation (NoNewPrivs would block the file-cap bind of 443/80).
 {{- end -}}
 
 {{- /* Role + listener env (merges with caller-supplied app env). */ -}}
-{{- $env := default dict $container.env -}}
 {{- $_ := set $env "TOWONEL_HUB_ENABLED" ($hub.enabled | toString) -}}
 {{- $_ := set $env "TOWONEL_EDGE_ENABLED" ($edge.enabled | toString) -}}
 {{- if $hub.enabled -}}
@@ -40,6 +46,8 @@ allowPrivilegeEscalation (NoNewPrivs would block the file-cap bind of 443/80).
   {{- if gt ($edge.tlsPort | int) 0 -}}
     {{- $_ := set $env "TOWONEL_EDGE_TLS_LISTEN_ADDR" (printf "%s:%v" $edge.bindAddress $edge.tlsPort) -}}
   {{- end -}}
+{{- end -}}
+{{- if or $edge.enabled (not (hasKey $env "TOWONEL_DATA_DIR")) -}}
   {{- $_ := set $env "TOWONEL_DATA_DIR" $edge.dataDir -}}
 {{- end -}}
 {{- $_ := set $container "env" $env -}}
@@ -97,7 +105,7 @@ allowPrivilegeEscalation (NoNewPrivs would block the file-cap bind of 443/80).
   {{- end -}}
 {{- end -}}
 
-{{- /* Edge: drop allowPrivilegeEscalation, hostNetwork, data volume. */ -}}
+{{- /* Edge: drop allowPrivilegeEscalation, hostNetwork. */ -}}
 {{- if $edge.enabled -}}
   {{- if $container.securityContext -}}
     {{- $_ := unset $container.securityContext "allowPrivilegeEscalation" -}}
@@ -106,10 +114,11 @@ allowPrivilegeEscalation (NoNewPrivs would block the file-cap bind of 443/80).
   {{- if not $v.defaultPodOptions.dnsPolicy -}}
     {{- $_ := set $v.defaultPodOptions "dnsPolicy" "ClusterFirstWithHostNet" -}}
   {{- end -}}
-  {{- /* Data volume: emptyDir unless persistence.data declares its own type,
-         which is how a PVC keeps the node identity across restarts. */ -}}
-  {{- $persistence := default dict $v.persistence -}}
-  {{- $data := deepCopy (default dict (index $persistence "data")) -}}
+{{- end -}}
+
+{{- /* Data volume: an edge gets an emptyDir unless persistence.data declares its
+       own type, which is how a PVC keeps the node identity across restarts. */ -}}
+{{- if or $edge.enabled $data.type -}}
   {{- if not $data.type -}}
     {{- $_ := set $data "type" "emptyDir" -}}
   {{- end -}}

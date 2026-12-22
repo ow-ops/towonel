@@ -3,6 +3,7 @@ templates:
   - common.yaml.tpl
 set:
   edge.enabled: false
+  controllers.main.containers.main.env.TOWONEL_HUB_DB_DRIVER: postgres
 tests:
   - it: scrapes hub-metrics when enabled
     set:

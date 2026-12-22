@@ -1,0 +1,67 @@
+suite: node hub persistence
+templates:
+  - common.yaml.tpl
+tests:
+  - it: refuses a SQLite hub without a volume
+    asserts:
+      - failedTemplate:
+          errorPattern: SQLite database needs a volume
+
+  - it: refuses a hub-only SQLite release without a volume
+    set:
+      edge.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: SQLite database needs a volume
+
+  - it: mounts the volume of a hub-only release
+    set:
+      edge.enabled: false
+      edge.dataDir: /var/lib/towonel
+      persistence.data.type: persistentVolumeClaim
+      persistence.data.existingClaim: towonel-node-data
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: data
+            persistentVolumeClaim:
+              claimName: towonel-node-data
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /var/lib/towonel
+          any: true
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TOWONEL_DATA_DIR
+            value: /var/lib/towonel
+
+  - it: needs no volume on Postgres
+    set:
+      edge.enabled: false
+      controllers.main.containers.main.env.TOWONEL_HUB_DB_DRIVER: postgres
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes
+
+  - it: leaves a data directory set in env alone
+    set:
+      edge.enabled: false
+      controllers.main.containers.main.env.TOWONEL_DATA_DIR: /srv/towonel
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TOWONEL_DATA_DIR
+            value: /srv/towonel

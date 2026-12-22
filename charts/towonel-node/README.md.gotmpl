@@ -15,13 +15,18 @@ enabled roles: hub-only renders a Deployment; an enabled edge renders a
 hostNetwork DaemonSet binding `:443`/`:80` on each node.
 
 ```sh
-# hub + edge in one process (default, single-node topology)
+# hub + edge in one process (default, single-node topology), on SQLite
 helm install towonel oci://codeberg.org/towonel/charts/towonel-node \
-  --namespace towonel --create-namespace
+  --namespace towonel --create-namespace \
+  --set persistence.data.type=persistentVolumeClaim \
+  --set persistence.data.existingClaim=towonel-node-data
 
-# hub only (control plane without a public listener)
+# hub only (control plane without a public listener), on Postgres; the secret
+# holds TOWONEL_HUB_DB_DSN, TOWONEL_HUB_KEK and TOWONEL_INVITE_HASH_KEY
 helm install towonel-hub oci://codeberg.org/towonel/charts/towonel-node \
-  --namespace towonel --set edge.enabled=false
+  --namespace towonel --set edge.enabled=false \
+  --set controllers.main.containers.main.env.TOWONEL_HUB_DB_DRIVER=postgres \
+  --set 'controllers.main.containers.main.envFrom[0].secretRef.name=towonel-hub'
 
 # edge only, e.g. one release per region
 helm install towonel-edge-eu oci://codeberg.org/towonel/charts/towonel-node \
@@ -31,11 +36,12 @@ helm install towonel-edge-eu oci://codeberg.org/towonel/charts/towonel-node \
 Deployment-specific configuration (database DSN, public URLs, region) is
 passed through `env`/`envFrom`.
 
-An enabled edge mounts a `data` volume at `edge.dataDir`, an `emptyDir`
-unless you set `persistence.data`. The node generates its identity key
-there (plus the hub KEK and invite-hash key when the hub shares the pod),
-so an `emptyDir` regenerates them on every restart. Back it with a claim,
-or pass the keys in as env.
+The `data` volume, mounted at `edge.dataDir`, holds the hub's SQLite
+database and the keys the node generates (node identity, hub KEK and
+invite-hash key). A hub that doesn't use Postgres must set
+`persistence.data`; the chart refuses to render without it. Otherwise an
+enabled edge falls back to an `emptyDir`, which regenerates the keys on
+every restart. Back it with a claim, or pass the keys in as env.
 
 {{ template "chart.maintainersSection" . }}
 

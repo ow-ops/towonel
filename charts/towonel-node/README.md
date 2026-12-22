@@ -15,13 +15,18 @@ enabled roles: hub-only renders a Deployment; an enabled edge renders a
 hostNetwork DaemonSet binding `:443`/`:80` on each node.
 
 ```sh
-# hub + edge in one process (default, single-node topology)
+# hub + edge in one process (default, single-node topology), on SQLite
 helm install towonel oci://codeberg.org/towonel/charts/towonel-node \
-  --namespace towonel --create-namespace
+  --namespace towonel --create-namespace \
+  --set persistence.data.type=persistentVolumeClaim \
+  --set persistence.data.existingClaim=towonel-node-data
 
-# hub only (control plane without a public listener)
+# hub only (control plane without a public listener), on Postgres; the secret
+# holds TOWONEL_HUB_DB_DSN, TOWONEL_HUB_KEK and TOWONEL_INVITE_HASH_KEY
 helm install towonel-hub oci://codeberg.org/towonel/charts/towonel-node \
-  --namespace towonel --set edge.enabled=false
+  --namespace towonel --set edge.enabled=false \
+  --set controllers.main.containers.main.env.TOWONEL_HUB_DB_DRIVER=postgres \
+  --set 'controllers.main.containers.main.envFrom[0].secretRef.name=towonel-hub'
 
 # edge only, e.g. one release per region
 helm install towonel-edge-eu oci://codeberg.org/towonel/charts/towonel-node \
@@ -31,11 +36,12 @@ helm install towonel-edge-eu oci://codeberg.org/towonel/charts/towonel-node \
 Deployment-specific configuration (database DSN, public URLs, region) is
 passed through `env`/`envFrom`.
 
-An enabled edge mounts a `data` volume at `edge.dataDir`, an `emptyDir`
-unless you set `persistence.data`. The node generates its identity key
-there (plus the hub KEK and invite-hash key when the hub shares the pod),
-so an `emptyDir` regenerates them on every restart. Back it with a claim,
-or pass the keys in as env.
+The `data` volume, mounted at `edge.dataDir`, holds the hub's SQLite
+database and the keys the node generates (node identity, hub KEK and
+invite-hash key). A hub that doesn't use Postgres must set
+`persistence.data`; the chart refuses to render without it. Otherwise an
+enabled edge falls back to an `emptyDir`, which regenerates the keys on
+every restart. Back it with a claim, or pass the keys in as env.
 
 ## Maintainers
 
@@ -72,7 +78,7 @@ Kubernetes: `>=1.31.0-0`
 | defaultPodOptions.securityContext | object | `{"fsGroup":10001,"runAsGroup":10001,"runAsNonRoot":true,"runAsUser":10001,"seccompProfile":{"type":"RuntimeDefault"}}` | Pod-level securityContext: non-root uid/gid 10001. The edge binds its privileged host ports (443/80) as this non-root user via the binary's file capabilities, so it never runs as root. |
 | defaultPodOptions.terminationGracePeriodSeconds | int | `30` | Grace period for in-flight connections on shutdown. |
 | edge.bindAddress | string | `"[::]"` | Bind address for the public TLS and plain-HTTP listeners. "[::]" is dual-stack. |
-| edge.dataDir | string | `"/data"` | Data directory backed by an emptyDir volume (TOWONEL_DATA_DIR). |
+| edge.dataDir | string | `"/data"` | Mount path of the `data` volume, for the hub too (TOWONEL_DATA_DIR). |
 | edge.enabled | bool | `true` | Run the public edge (TOWONEL_EDGE_ENABLED). Switches the workload to a hostNetwork DaemonSet; pin it to the right nodes with nodeSelector/affinity. |
 | edge.healthBindAddress | string | `"0.0.0.0"` | Bind address for the edge health/metrics listener. |
 | edge.httpPort | int | `80` | Plain HTTP port for ACME HTTP-01 and redirects. |
