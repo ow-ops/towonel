@@ -2,11 +2,13 @@
 
 FROM --platform=$BUILDPLATFORM rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS chef
 ARG BUILDARCH
-# renovate: datasource=github-releases depName=ziglang/zig
+# renovate: datasource=forgejo-tags depName=ziglang/zig registryUrl=https://codeberg.org
 ARG ZIG_VERSION=0.16.0
-# renovate: datasource=github-releases depName=rust-cross/cargo-zigbuild
+# https://ziglang.org/download/
+ARG ZIG_MINISIGN_KEY=RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+# renovate: datasource=crate depName=cargo-zigbuild
 ARG CARGO_ZIGBUILD_VERSION=0.23.4
-# renovate: datasource=github-releases depName=mozilla/sccache
+# renovate: datasource=crate depName=sccache
 ARG SCCACHE_VERSION=0.17.0
 # renovate: datasource=crate depName=cargo-chef
 ARG CARGO_CHEF_VERSION=0.1.77
@@ -14,25 +16,28 @@ ARG CARGO_CHEF_VERSION=0.1.77
 ENV CARGO_INCREMENTAL=0
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libclang-dev clang \
+    && apt-get install -y --no-install-recommends libclang-dev clang minisign \
     && rm -rf /var/lib/apt/lists/*
 
+# minisign checks the signature but not that it is for this file, which only
+# the trusted comment names.
 RUN case "${BUILDARCH}" in \
-        amd64) HOST_TARGET=x86_64-unknown-linux-musl; ZIG_ARCH=x86_64; SCCACHE_ARCH=x86_64 ;; \
-        arm64) HOST_TARGET=aarch64-unknown-linux-gnu; ZIG_ARCH=aarch64; SCCACHE_ARCH=aarch64 ;; \
+        amd64) ZIG_ARCH=x86_64 ;; \
+        arm64) ZIG_ARCH=aarch64 ;; \
         *) echo "Unsupported BUILDARCH: ${BUILDARCH}" >&2; exit 1 ;; \
     esac \
-    && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" \
-       | tar -xJ -C /opt \
-    && ln -s "/opt/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig \
-    && curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CARGO_ZIGBUILD_VERSION}/cargo-zigbuild-${HOST_TARGET}.tar.xz" \
-       | tar -xJO "cargo-zigbuild-${HOST_TARGET}/cargo-zigbuild" > /usr/local/bin/cargo-zigbuild \
-    && chmod +x /usr/local/bin/cargo-zigbuild \
-    && curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-${SCCACHE_ARCH}-unknown-linux-musl.tar.gz" \
-       | tar -xzO "sccache-v${SCCACHE_VERSION}-${SCCACHE_ARCH}-unknown-linux-musl/sccache" > /usr/local/bin/sccache \
-    && chmod +x /usr/local/bin/sccache
+    && ZIG="zig-${ZIG_ARCH}-linux-${ZIG_VERSION}" \
+    && cd /tmp \
+    && curl -fsSL --remote-name-all "https://ziglang.org/download/${ZIG_VERSION}/${ZIG}.tar.xz{,.minisig}" \
+    && minisign -Vm "${ZIG}.tar.xz" -P "${ZIG_MINISIGN_KEY}" \
+    && grep -q "^trusted comment:.*file:${ZIG}.tar.xz\b" "${ZIG}.tar.xz.minisig" \
+    && tar -xJf "${ZIG}.tar.xz" -C /opt \
+    && rm "${ZIG}.tar.xz" "${ZIG}.tar.xz.minisig" \
+    && ln -s "/opt/${ZIG}/zig" /usr/local/bin/zig
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${BUILDARCH},sharing=locked \
-    cargo install --locked cargo-chef --version "${CARGO_CHEF_VERSION}"
+    cargo install --locked cargo-chef --version "${CARGO_CHEF_VERSION}" \
+    && cargo install --locked cargo-zigbuild --version "${CARGO_ZIGBUILD_VERSION}" \
+    && cargo install --locked sccache --version "${SCCACHE_VERSION}" --no-default-features --features s3
 
 # Sourced by each build RUN: maps TARGETARCH to RUST_TARGET and, when
 # ENABLE_SCCACHE=1, starts the cache server. Idle timeout off: the compile

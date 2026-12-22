@@ -5,7 +5,9 @@
     ":semanticCommitTypeAll(chore)",
     ":gitSignOff",
     "helpers:pinGitHubActionDigests",
-    "docker:pinDigests"
+    "docker:pinDigests",
+    "customManagers:dockerfileVersions",
+    "customManagers:githubActionsVersions"
   ],
   "lockFileMaintenance": {
     "enabled": true,
