@@ -116,8 +116,8 @@ tokio = { workspace = true }
 [lints]
 
 [workspace.dependencies]
-iroh = { version = "1.4.1" }
-noq-proto = { version = "1.4", default-features = false }
+iroh = { version = "1.7" }
+noq-proto = { version = "1.7", default-features = false }
 ed25519-dalek = { version = "3.0", features = ["serde", "rand_core"] }
 ciborium = "0.2"
 sea-orm = { version = "2", features = [
@@ -250,8 +250,8 @@ webauthn-rs = { version = "0.5" }
 uuid = { version = "1", features = ["v5"] }
 tikv-jemallocator = "0.7"
 
-# BBRv3 pacing, idle bandwidth, receive-buffer, and assembler coalescing fixes.
+# BBRv3 pacing (n0-computer/noq#802), idle bandwidth and receive-buffer fixes.
 [patch.crates-io]
-noq = { git = "https://github.com/eleboucher/noq", rev = "5eb27882a92dc8d4a4fdda1f1ebd7f927506515d" }
-noq-proto = { git = "https://github.com/eleboucher/noq", rev = "5eb27882a92dc8d4a4fdda1f1ebd7f927506515d" }
-noq-udp = { git = "https://github.com/eleboucher/noq", rev = "5eb27882a92dc8d4a4fdda1f1ebd7f927506515d" }
+noq = { git = "https://github.com/eleboucher/noq", rev = "b803c2eaa6140cd51e5308f38b6fd1f8311d7ad7" }
+noq-proto = { git = "https://github.com/eleboucher/noq", rev = "b803c2eaa6140cd51e5308f38b6fd1f8311d7ad7" }
+noq-udp = { git = "https://github.com/eleboucher/noq", rev = "b803c2eaa6140cd51e5308f38b6fd1f8311d7ad7" }

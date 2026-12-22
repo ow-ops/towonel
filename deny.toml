@@ -102,17 +102,11 @@ skip = [
   { crate = "wit-bindgen" },
   { crate = "r-efi" },
   { crate = "rand" },
-  # noq-proto still pins aes-gcm 0.10 while our direct dep is on 0.11; the
-  # whole AEAD stack doubles up until noq ships an aes-gcm 0.11 release.
-  { crate = "aead" },
-  { crate = "aes" },
-  { crate = "aes-gcm" },
-  { crate = "cipher" },
-  { crate = "ctr" },
-  { crate = "ghash" },
-  { crate = "inout" },
-  { crate = "polyval" },
-  { crate = "universal-hash" },
+  # fips204 is on sha3 0.10; the ml-kem in noq-proto is on 0.12.
+  { crate = "keccak" },
+  { crate = "sha3" },
+  # rqrr and n0-dns-resolver pull lru 0.18, iroh-relay 0.19.
+  { crate = "lru" },
 ]
 skip-tree = []
 
@@ -120,5 +114,5 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# noq BBRv3 fixes (n0-computer/noq#802, #852) until they ship.
+# The noq fixes patched in by Cargo.toml, until they ship.
 allow-git = ["https://github.com/eleboucher/noq"]
