@@ -186,7 +186,7 @@ argon2 = "0.6"
 totp-rs = { version = "6", default-features = false, features = ["alloc"] }
 subtle = "2.6"
 zeroize = { version = "1", features = ["derive"] }
-rpassword = "7"
+rpassword = "8"
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = [
   "std",
