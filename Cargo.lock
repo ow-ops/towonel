@@ -2369,7 +2369,7 @@ dependencies = [
  "portable-atomic",
  "quanta",
  "rand 0.9.5",
- "smallvec",
+ "smallvec 1.16.6",
  "spinning_top",
  "web-time",
 ]
@@ -2381,7 +2381,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
 dependencies = [
  "arraydeque",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2592,7 +2592,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.6",
  "tokio",
  "want",
 ]
@@ -2744,7 +2744,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.6",
  "zerovec",
 ]
 
@@ -2809,7 +2809,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.6",
  "utf8_iter",
 ]
 
@@ -2943,7 +2943,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
  "strum",
  "time",
  "tokio",
@@ -3762,7 +3762,7 @@ dependencies = [
  "futures-util",
  "parking_lot",
  "portable-atomic",
- "smallvec",
+ "smallvec 1.16.6",
  "tagptr",
  "uuid",
 ]
@@ -4167,7 +4167,7 @@ dependencies = [
  "num-iter",
  "num-traits",
  "rand 0.8.8",
- "smallvec",
+ "smallvec 1.16.6",
  "zeroize",
 ]
 
@@ -4647,7 +4647,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link 0.2.1",
 ]
 
@@ -4955,7 +4955,7 @@ dependencies = [
  "num_enum",
  "rand 0.10.4",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
  "socket2",
  "tokio",
  "tokio-util",
@@ -6101,7 +6101,7 @@ dependencies = [
  "nohash-hasher",
  "num-traits",
  "serde_core",
- "smallvec",
+ "smallvec 1.16.6",
  "zmij",
 ]
 
@@ -6443,6 +6443,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
+
+[[package]]
 name = "smawk"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6561,7 +6567,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "smallvec",
+ "smallvec 1.16.6",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -6669,7 +6675,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "smallvec",
+ "smallvec 1.16.6",
  "sqlx-core",
  "stringprep",
  "thiserror 2.0.21",
@@ -7451,7 +7457,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "smallvec",
+ "smallvec 2.0.0",
  "socket2",
  "subtle",
  "tabled",
@@ -7529,7 +7535,7 @@ checksum = "adbc64cba7137545b8044cb1fe9814f7aacf3c6b5f9b45be8bb5db538befdb26"
 dependencies = [
  "js-sys",
  "opentelemetry",
- "smallvec",
+ "smallvec 1.16.6",
  "tracing",
  "tracing-core",
  "tracing-log",
@@ -7560,7 +7566,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.6",
  "thread_local",
  "tracing",
  "tracing-core",

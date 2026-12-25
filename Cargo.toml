@@ -216,7 +216,7 @@ ldap3 = { version = "0.12", default-features = false, features = [
 backon = "1"
 ppp = "2"
 papaya = "0.2"
-smallvec = "1"
+smallvec = "2"
 tokio-util = { version = "0.7", features = ["rt", "compat"] }
 yamux = "0.14"
 blake3 = "1"
